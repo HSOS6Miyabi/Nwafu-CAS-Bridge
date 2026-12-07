@@ -1,0 +1,10 @@
+.git
+.github
+target
+.env
+config.json
+last-cas-response.xml
+*.tar.gz
+compose.local.yaml
+compose.override.yaml
+compose.override.yml

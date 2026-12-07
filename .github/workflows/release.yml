@@ -1,0 +1,151 @@
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cas-bridge-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      CAS_BRIDGE_IMAGE: cas-bridge:ci
+      CAS_BRIDGE_SERVICE_URL: https://bridge.example.invalid/cas/callback
+      CAS_BRIDGE_LOGIN_URL: https://cas.example.invalid/login
+      CAS_BRIDGE_VALIDATE_URL: https://cas.example.invalid/p3/serviceValidate
+      CAS_BRIDGE_CALLBACKS: '["https://client.example.invalid/callback"]'
+      CAS_BRIDGE_EXPECTED_CLIENT_ID: example-client
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve dependencies
+        run: cargo generate-lockfile
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: Build optimized executable
+        run: cargo build --locked --release
+      - name: Measure optimized userinfo throughput
+        run: |
+          set -o pipefail
+          cargo test --locked --release -- --ignored --nocapture | tee /tmp/rust-benchmark.txt
+          grep 'userinfo in-process:' /tmp/rust-benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Build static Docker image
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          docker build --label "org.opencontainers.image.title=Nwafu CAS Bridge" \
+            --label "org.opencontainers.image.version=$version" -t "$CAS_BRIDGE_IMAGE" .
+      - name: Verify constrained container and resource discovery
+        run: |
+          set -euo pipefail
+          cat > /tmp/compose-limits.yaml <<'EOF'
+          services:
+            cas-bridge:
+              cpus: 0.5
+              mem_limit: 128m
+          EOF
+          echo "COMPOSE_FILE=compose.yaml:/tmp/compose-limits.yaml" >> "$GITHUB_ENV"
+          export COMPOSE_FILE=compose.yaml:/tmp/compose-limits.yaml
+          docker compose config --quiet
+          docker compose up -d --no-build --pull never
+          for attempt in $(seq 1 45); do
+            if curl -fsS http://127.0.0.1:18084/health > /tmp/cas-health.json; then
+              python3 -c 'import json; d=json.load(open("/tmp/cas-health.json")); assert d["status"] == "up" and d["configured"] is False'
+              docker compose exec -T cas-bridge /usr/local/bin/nwafu-cas-bridge --healthcheck 127.0.0.1:18084
+              docker compose logs --no-color cas-bridge > /tmp/cas-startup.log
+              python3 - <<'PY'
+          import re
+          log = open('/tmp/cas-startup.log').read()
+          line = next(line for line in log.splitlines() if 'Resources: ' in line)
+          settings = {k: int(v) for k, v in re.findall(r'(\w+)=(\d+)', line)}
+          assert settings['detected_cpus'] == 1, settings
+          assert settings['detected_memory_bytes'] == 128 * 1024 * 1024, settings
+          assert settings['worker_threads'] == 1, settings
+          assert settings['validation_limit'] == 3, settings
+          assert settings['token_store_max_bytes'] == 16 * 1024 * 1024, settings
+          print(line)
+          PY
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+      - name: Measure container size, HTTP throughput and idle resources
+        run: |
+          set -o pipefail
+          python3 scripts/measure.py | tee /tmp/container-benchmark.txt
+          cat /tmp/container-benchmark.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Stop Compose deployment
+        if: always()
+        run: docker compose down --volumes
+      - name: Package Linux x86-64 release
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          name="nwafu-cas-bridge-v${version}-linux-x86_64"
+          mkdir -p "dist/$name"
+          install -m 0755 target/release/nwafu-cas-bridge "dist/$name/"
+          install -m 0644 README.md config.example.json Cargo.lock "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64-release
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+      - name: Sign in to Docker Hub
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Publish verified Docker image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          test -n "$version"
+          docker tag "$CAS_BRIDGE_IMAGE" "kenvix/cas-bridge:$version"
+          docker tag "$CAS_BRIDGE_IMAGE" kenvix/cas-bridge:latest
+          docker push "kenvix/cas-bridge:$version"
+          docker push kenvix/cas-bridge:latest
+
+  release:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-x86_64-release
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -nE 's/^version = "([^"]+)".*/\1/p' Cargo.toml | head -n1)
+          tag="v$version"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            exit 0
+          fi
+          gh release create "$tag" dist/*.tar.gz dist/*.sha256 \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
+            --notes "Nwafu CAS Bridge $version. Adaptive container resource sizing, static Docker Hub image kenvix/cas-bridge:$version, Linux x86-64 executable and checksum."

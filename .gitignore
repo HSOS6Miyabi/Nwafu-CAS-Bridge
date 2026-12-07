@@ -1,0 +1,7 @@
+/target/
+/config.json
+/.env
+/last-cas-response.xml
+/compose.local.yaml
+/compose.override.yaml
+/compose.override.yml
