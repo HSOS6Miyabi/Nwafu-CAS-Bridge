@@ -27,9 +27,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Resolve dependencies
-        run: cargo generate-lockfile
+        run: test -f Cargo.lock || cargo generate-lockfile
       - name: Test
         run: cargo test --locked --all-targets
+      - name: Static analysis
+        run: cargo clippy --locked --all-targets
       - name: Build optimized executable
         run: cargo build --locked --release
       - name: Measure optimized userinfo throughput
@@ -69,6 +71,7 @@ jobs:
           assert settings['detected_cpus'] == 1, settings
           assert settings['detected_memory_bytes'] == 128 * 1024 * 1024, settings
           assert settings['worker_threads'] == 1, settings
+          assert 1 <= settings['connection_limit'] <= 170, settings
           assert settings['validation_limit'] == 3, settings
           assert settings['token_store_max_bytes'] == 16 * 1024 * 1024, settings
           print(line)
@@ -148,4 +151,4 @@ jobs:
           fi
           gh release create "$tag" dist/*.tar.gz dist/*.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
-            --notes "Nwafu CAS Bridge $version. Adaptive container resource sizing, static Docker Hub image kenvix/cas-bridge:$version, Linux x86-64 executable and checksum."
+            --notes "Nwafu CAS Bridge $version. S256 PKCE, optional CAS service session binding, atomic token exchange, bounded HTTP connections and stricter CAS response validation. Static Docker Hub image kenvix/cas-bridge:$version, Linux x86-64 executable and checksum."

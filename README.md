@@ -32,7 +32,7 @@ sequenceDiagram
 
 转接服务充当 CAS 客户端和 OAuth 2.0 授权码提供商。业务应用通过 Casdoor 登录时，可继续使用 Casdoor 提供的标准 OAuth 2.0 或 OpenID Connect（OIDC）接口。
 
-本服务支持具有客户端密钥的服务端授权码客户端。访问令牌为短期不透明字符串，须通过用户信息接口获取身份信息。当前不提供 OIDC Discovery、ID Token、JWKS、PKCE、刷新令牌、令牌撤销、单点登出或动态客户端注册接口。
+本服务支持具有客户端密钥的服务端授权码客户端以及 S256 PKCE。访问令牌为短期不透明字符串，须通过用户信息接口获取身份信息。当前不提供 OIDC Discovery、ID Token、JWKS、刷新令牌、令牌撤销、单点登出或动态客户端注册接口。
 
 ### 1. 地址规划
 
@@ -74,7 +74,7 @@ printf '%s' "$CLIENT_SECRET" | sha256sum
 unset CLIENT_SECRET
 ```
 
-将输出中的 64 位十六进制摘要填入 `CAS_BRIDGE_EXPECTED_CLIENT_SECRET_SHA256`。计算摘要时不要附加换行符。原始密钥仅保存在受保护的 OAuth 客户端中；摘要及部署配置也应妥善保管。摘要为空时，令牌兑换不可用。
+将输出中的 64 位十六进制摘要填入 `CAS_BRIDGE_EXPECTED_CLIENT_SECRET_SHA256`。计算摘要时不要附加换行符。原始密钥仅保存在受保护的 OAuth 客户端中；摘要及部署配置也应妥善保管。摘要为空时，健康检查仍可使用，但服务拒绝新的授权请求及令牌兑换。
 
 ### 2. 配置 Docker Compose
 
@@ -92,6 +92,8 @@ services:
       CAS_BRIDGE_EXPECTED_CLIENT_SECRET_SHA256: ""
       CAS_BRIDGE_FLOW_COOKIE: "cas_bridge_flow"
       CAS_BRIDGE_COOKIE_PATH: "/cas/bridge/"
+      CAS_BRIDGE_REQUIRE_PKCE: "true"
+      CAS_BRIDGE_BIND_SERVICE_TO_FLOW: "false"
 ```
 
 将虚构地址、客户端 ID 和空摘要替换为实际值。验证地址应使用 CAS 服务器实际提供的、返回 CAS XML 的 `serviceValidate` 或 `p3/serviceValidate` 接口。若有多个允许的 OAuth 回调地址，可在 JSON 数组中逐个列出。当前实例仅使用一组客户端 ID 和密钥。
@@ -155,6 +157,8 @@ location = /cas/bridge/health {
 
 上述路径配置对应的 CAS 服务地址为 `https://bridge.example.invalid/cas/bridge/callback`，OAuth 授权地址为 `https://bridge.example.invalid/cas/bridge/authorize`。浏览器访问这两个端点时应使用相同的 HTTPS 域名，且 Cookie 路径应覆盖两者。浏览器会话 Cookie 使用 `Secure`、`HttpOnly` 和 `SameSite=Lax` 属性。CAS 回调地址必须由 CAS 服务管理方允许使用，并通过浏览器 GET 请求传递 Ticket。
 
+如 CAS 服务允许在已注册的回调地址上附加查询参数，建议将 `CAS_BRIDGE_BIND_SERVICE_TO_FLOW` 设为 `true`。每次登录时，转接服务生成独立的随机 `bridge_flow` 参数，将其加入 CAS 的 `service` 地址，并在回调及 Ticket 验证时检查同一会话。启用前须确认 CAS 服务登记规则允许该参数，且 CAS 会按完整的 `service` 地址验证 Ticket。仅接受固定回调地址的 CAS 服务可保持此参数为 `false`。固定地址模式仍依赖浏览器会话 Cookie，无法将 CAS Ticket 与特定登录会话进行独立的服务地址绑定。两种模式下，同一浏览器均应避免同时发起多次登录。
+
 重新加载反向代理后，检查公网健康端点：
 
 ```sh
@@ -181,11 +185,11 @@ curl -fsS https://bridge.example.invalid/cas/bridge/health
 | Token URL | `https://bridge.example.invalid/cas/bridge/token` |
 | UserInfo URL | `https://bridge.example.invalid/cas/bridge/userinfo` |
 | Scope | `profile email`（转接服务返回固定用户信息字段，不根据 Scope 筛选字段） |
-| Enable PKCE | 关闭 |
+| Enable PKCE | 启用（S256）；与转接服务的 `CAS_BRIDGE_REQUIRE_PKCE` 配合使用 |
 | Logout URL | 留空 |
 | Favicon | 按需要填写 |
 
-使用自定义 OAuth 类型，不使用 OIDC 类型；转接服务没有 OIDC 发现或 ID Token 接口。客户端密钥认证采用 HTTP Basic（OAuth 表单编码后的凭据）或表单中的 `client_id` 和 `client_secret`。Casdoor 的服务端必须能够访问 Token URL 和 UserInfo URL，浏览器必须能够访问 Auth URL 和 CAS 服务回调地址。
+使用自定义 OAuth 类型。转接服务没有 OIDC 发现或 ID Token 接口。若 Casdoor 版本尚未提供 PKCE 选项，可暂时将 `CAS_BRIDGE_REQUIRE_PKCE` 设置为 `false`；即使不强制要求 PKCE，凡是授权请求携带 S256 challenge，兑换令牌时仍必须验证对应的 verifier。客户端密钥认证采用 HTTP Basic（OAuth 表单编码后的凭据）或表单中的 `client_id` 和 `client_secret`。Casdoor 的服务端必须能够访问 Token URL 和 UserInfo URL，浏览器必须能够访问 Auth URL 和 CAS 服务回调地址。
 
 Casdoor 向外部 OAuth 提供商发送的回调地址通常为其公开站点的 `/callback`。如果部署在子路径或使用其他回调地址，以实际授权请求中的 `redirect_uri` 为准，并将其加入转接服务的回调白名单。
 
@@ -202,11 +206,10 @@ Casdoor 向外部 OAuth 提供商发送的回调地址通常为其公开站点�
 | Display name | `displayName` |
 | Email | `email` |
 | Affiliation | `affiliation` |
-| Email verified（支持此映射的版本） | `email_verified` |
 
 其中 ID 和 Username 均来自 CAS 返回的用户标识。ID 是建立稳定的外部身份关联所必需的字段。其他未返回的用户字段留空；邮箱验证状态保持为未验证。
 
-如果当前版本界面没有邮箱验证状态映射项，可在支持该字段的版本中通过提供商 API 设置 `userMapping.emailVerified` 为 `email_verified`。本服务始终返回布尔值 `false`，不应根据邮箱字段非空就自动认定邮箱已经验证。
+Casdoor 的自定义 OAuth 提供商默认读取 `email_verified` 作为邮箱验证状态，亦可通过提供商 API 将 `userMapping.emailVerified` 显式指定为 `email_verified`。本服务始终返回布尔值 `false`，因此邮箱保持未验证状态。
 
 官方参考：[用户字段映射](https://casdoor.ai/docs/provider/oauth/user-mapping/)。
 
@@ -267,10 +270,10 @@ Casdoor 向外部 OAuth 提供商发送的回调地址通常为其公开站点�
 OAuth 客户端应生成不可预测的 `state`，将其与本次浏览器登录会话关联保存，然后将浏览器重定向到授权地址：
 
 ```text
-https://bridge.example.invalid/cas/bridge/authorize?response_type=code&client_id=example-client&redirect_uri=https%3A%2F%2Fidp.example.invalid%2Fcallback&state=RANDOM_STATE
+https://bridge.example.invalid/cas/bridge/authorize?response_type=code&client_id=example-client&redirect_uri=https%3A%2F%2Fidp.example.invalid%2Fcallback&state=RANDOM_STATE&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
 ```
 
-示例中的 `RANDOM_STATE` 仅为占位符，实际每次登录均应重新生成。客户端 ID、回调地址及响应类型必须符合配置。转接服务设置浏览器会话 Cookie 后返回 HTTP 302，将浏览器送往 CAS 登录地址。
+示例中的 `RANDOM_STATE` 仅为占位符。示例 challenge 来自 [RFC 7636 附录 B](https://www.rfc-editor.org/rfc/rfc7636#appendix-B) 的公开测试数据。实际客户端应为每次登录独立生成随机 state 及符合规范的 code_verifier，以 `BASE64URL(SHA256(code_verifier))`（不带填充字符）生成 code_challenge，并安全保存 verifier。客户端 ID、回调地址及响应类型必须符合配置。转接服务设置浏览器会话 Cookie 后返回 HTTP 302，将浏览器送往 CAS 登录地址。
 
 ### 2. CAS 验证及授权码返回
 
@@ -280,7 +283,7 @@ CAS 登录成功后，将浏览器重定向到服务回调地址：
 https://bridge.example.invalid/cas/bridge/callback?ticket=ST-EXAMPLE
 ```
 
-转接服务向 CAS 验证接口发送 `ticket` 和 `service`，检查返回的 CAS XML 响应。验证成功后，通过 HTTP 302 向 OAuth 客户端的回调地址传递授权码：
+开启会话地址绑定时，CAS 回调还须保留授权时生成的 `bridge_flow` 查询参数。转接服务向 CAS 验证接口发送 `ticket` 和对应的 `service`，检查返回的 CAS XML 响应。验证成功后，通过 HTTP 302 向 OAuth 客户端的回调地址传递授权码：
 
 ```text
 https://idp.example.invalid/callback?code=EXAMPLE_CODE&state=RANDOM_STATE
@@ -297,11 +300,12 @@ curl --fail-with-body -sS \
   --user 'example-client' \
   --data-urlencode 'grant_type=authorization_code' \
   --data-urlencode 'code=EXAMPLE_CODE' \
+  --data-urlencode 'code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk' \
   --data-urlencode 'redirect_uri=https://idp.example.invalid/callback' \
   https://bridge.example.invalid/cas/bridge/token
 ```
 
-示例采用普通字母、数字和连字符组成的客户端 ID 及十六进制密钥。若客户端凭据包含特殊字符，应遵循 OAuth 2.0 的 HTTP Basic 表单编码规则，或使用 URL 编码的表单认证。真实授权码来自当前登录流程，且须在有效期内兑换；如果 Casdoor 已兑换该授权码，则不能再次使用。
+示例采用普通字母、数字和连字符组成的客户端 ID 及十六进制密钥。若客户端凭据包含特殊字符，应遵循 OAuth 2.0 的 HTTP Basic 表单编码规则，或使用 URL 编码的表单认证。真实授权码及 verifier 来自当前登录流程，且须在授权码有效期内兑换。只有成功生成访问令牌后，授权码才会被消费；重复兑换已消费的授权码将失败。未使用 PKCE 的授权请求在兑换时须省略 code_verifier。
 
 成功响应示例：
 
@@ -352,20 +356,22 @@ CAS 用户属性映射规则：
 
 | HTTP 状态 | error | 排查方法 |
 | --- | --- | --- |
-| 400 | `invalid_authorization_request` | 核对客户端 ID、回调白名单、response_type 和 state |
+| 400 | `invalid_authorization_request` | 核对客户端 ID、回调白名单、response_type、state 和 PKCE challenge |
 | 400 | `missing_cas_browser_session` | 检查授权与 CAS 回调是否使用相同 HTTPS 域名，Cookie 路径是否覆盖回调地址 |
 | 400 | `invalid_or_expired_flows` | 重新开始授权流程；检查会话有效期和容器是否重启 |
+| 400 | `invalid_cas_flow` | 检查 CAS 回调中的 bridge_flow 参数是否与当前浏览器会话一致 |
 | 400 | `invalid_cas_ticket` / `cas_INVALID_TICKET` | 检查 Ticket 格式、有效期和是否已消费 |
 | 400 | `cas_INVALID_SERVICE` / `cas_UNAUTHORIZED_SERVICE` | 检查 CAS 服务登记及 service 参数是否一致 |
 | 400 | `invalid_or_expired_codes` | 授权码已过期、已消费或服务已重启，请重新登录 |
-| 400 | `invalid_grant` | 检查令牌请求中的 redirect_uri 是否与原授权请求完全一致 |
+| 400 | `invalid_grant` | 检查 redirect_uri 与原授权请求是否一致、code_verifier 是否正确 |
 | 400 | `unsupported_grant_type` | 使用 authorization_code 授权类型 |
 | 401 | `invalid_client` | 检查客户端 ID、原始密钥及 SHA-256 摘要 |
 | 401 | `invalid_token` / `invalid_or_expired_tokens` | 检查 Bearer 请求头及访问令牌有效期 |
 | 415 | `unsupported_media_type` | 令牌请求使用 application/x-www-form-urlencoded |
 | 502 | `invalid_cas_response` / `cas_missing_user` | 检查 CAS 返回的 XML、命名空间、用户字段和大小限制 |
 | 502 | `cas_bridge_unavailable` | 检查上游网络、DNS、TLS 证书、响应状态及超时 |
-| 503 | `bridge_busy` | 检查容器资源限制、并发请求数和存储预算，降低负载或调整配置 |
+| 503 | `bridge_busy` | 检查并发请求数和存储预算；令牌兑换阶段可在授权码有效期内重试 |
+| 503 | `bridge_not_configured` | 设置非空客户端密钥的 SHA-256 摘要后重新创建容器 |
 
 如果 Casdoor 报告无法读取外部用户 ID，首先检查 User mapping 的 ID 是否设置为 `id`，并核对用户信息接口返回值。遇到多个容器实例造成会话失效时，应确保转接服务使用单个实例；当前内存状态未在实例之间共享。
 
@@ -382,6 +388,7 @@ CAS 用户属性映射规则：
 | `worker_threads` | auto | Tokio 工作线程；1 表示单线程运行时 |
 | `blocking_threads` | auto | 最大阻塞工作线程数 |
 | `request_limit` | auto | 并发 HTTP 请求处理数，不含健康检查 |
+| `connection_limit` | auto | 同时接收的 TCP 连接数，包括健康检查 |
 | `validation_limit` | auto | 并发 CAS 验证数 |
 | `pool_max_idle_per_host` | auto | 每个上游主机的最大空闲连接数 |
 | `store_shards` | auto | 每种状态存储的分片数，须为 2 的幂 |
@@ -413,9 +420,13 @@ services:
 | `connect_timeout_seconds` | 5 | 上游连接超时（秒） |
 | `upstream_timeout_seconds` | 10 | 上游请求超时（秒） |
 | `body_timeout_seconds` | 10 | 请求体读取超时（秒） |
+| `header_timeout_seconds` | 15 | HTTP 请求头读取超时（秒） |
+| `max_header_bytes` | 65536 | HTTP/1.1 连接缓冲区大小上限（字节，最少 8192） |
+| `shutdown_timeout_seconds` | 15 | 关闭监听后等待现有连接结束的最长时间（秒） |
 | `pool_idle_timeout_seconds` | 30 | 空闲连接保留时间（秒） |
 | `blocking_thread_keep_alive_seconds` | 5 | 空闲阻塞工作线程保留时间（秒） |
 | `max_form_bytes` | 65536 | 表单及查询字符串大小限制（字节） |
+| `max_parameters` | 64 | 单个表单或查询字符串中的最大参数数量 |
 | `max_state_bytes` | 4096 | OAuth state 大小限制（字节） |
 | `max_ticket_bytes` | 2048 | CAS Ticket 大小限制（字节） |
 | `max_xml_bytes` | 1048576 | CAS XML 大小限制（字节） |
@@ -423,16 +434,16 @@ services:
 | `max_profile_bytes` | 16384 | 用户信息大小限制（字节） |
 | `xml_blocking_threshold_bytes` | 32768 | 转交阻塞线程池解析 XML 的大小阈值（字节） |
 
-完整配置参见 [compose.yaml](compose.yaml) 和 [config.example.json](config.example.json)。配置只在启动时加载。更新环境变量或文件后重新创建容器。
+安全选项 `require_pkce` 和 `bind_service_to_flow` 接受布尔值 `true` 或 `false`，默认均为 `false`。建议启用 S256 PKCE，并在 CAS 服务支持动态查询参数时启用会话地址绑定。完整配置参见 [compose.yaml](compose.yaml) 和 [config.example.json](config.example.json)。配置只在启动时加载。更新环境变量或文件后重新创建容器。
 
 ### 3. 安全与性能
 
 - Tokio 和 Axum 提供异步 HTTP 服务；reqwest 共享连接池并通过 rustls 验证上游 HTTPS 证书，禁用上游重定向和代理。
-- 三种状态分别采用分片存储，使用密码学安全随机数生成 256 位凭据，限制记录数量和数据大小；授权码只能原子消费一次。
+- 三种状态分别采用分片存储，使用密码学安全随机数生成 256 位凭据，限制记录数量和数据大小；令牌兑换成功时原子消费授权码，校验失败或令牌存储容量不足时保留尚未过期的授权码。
 - 清理任务在下一条记录到期或存储状态变化时唤醒，存储为空时休眠。集中到期的数据按批次清理，大型空哈希表释放预留容量。
-- 限制并发请求和 XML 解析规模，较大的 XML 响应交由阻塞线程池处理。拒绝 DTD 和实体声明。用户信息仅序列化一次，之后复用不可变字节数据。
+- 限制 TCP 连接、并发请求、HTTP 请求头、表单参数及 XML 解析规模。连接读取请求头超时后关闭，服务关闭时等待现有连接结束，超时后终止剩余连接。较大的 XML 响应交由阻塞线程池处理。拒绝 DTD、实体声明、歧义认证结果及歧义用户标识。用户信息仅序列化一次，之后复用不可变字节数据。
 - 会话、授权码和访问令牌均保存在进程内存中，容器重启后失效。使用单个实例部署；反向代理应根据实际负载限制请求速率及连接数。
-- 如需诊断 CAS 属性，可设置 `capture_cas_user` 为指定用户标识，并配置私有的 `capture_directory`。Unix 系统上首次匹配的成功响应会保存为权限 0600 的 `last-cas-response.xml`，已有文件不被覆盖。Compose 使用私有诊断数据卷。XML 可能包含个人信息，生产环境默认关闭此功能，并妥善保管诊断文件。
+- 如需诊断 CAS 属性，可设置 `capture_cas_user` 为指定用户标识，并配置私有的 `capture_directory`。Unix 系统上首次匹配的成功响应会保存为权限 0600 的 `last-cas-response.xml`，采用原子文件发布方式，已有文件不被覆盖。诊断文件写入失败时记录不含个人信息的错误提示，正常认证流程仍可继续。Compose 使用私有诊断数据卷。XML 可能包含个人信息，生产环境默认关闭此功能，并妥善保管诊断文件。
 
 ## 六、原生构建
 
@@ -451,7 +462,7 @@ chmod 600 config.json
 CAS_BRIDGE_CONFIG="$PWD/config.json" ./target/release/nwafu-cas-bridge
 ```
 
-程序优先读取 `CAS_BRIDGE_CONFIG` 指定的 JSON 文件，未指定时尝试读取可执行文件所在目录的 `config.json`。同名环境变量优先于 JSON 配置。也可以完全通过环境变量启动。环境变量中的回调白名单使用 JSON 数组字符串，数值参数使用无符号整数，支持自动计算的参数还可使用 `auto`。
+程序优先读取 `CAS_BRIDGE_CONFIG` 指定的 JSON 文件，未指定时尝试读取可执行文件所在目录的 `config.json`。同名环境变量优先于 JSON 配置。也可以完全通过环境变量启动。环境变量中的回调白名单使用 JSON 数组字符串，数值参数使用无符号整数，支持自动计算的参数还可使用 `auto`；布尔环境变量使用 `true` 或 `false`。
 
 ## 七、测试与发布
 

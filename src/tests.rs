@@ -7,7 +7,7 @@ const SECRET: &str = "a+b:secret";
 const CLIENT: &str = "example-client";
 const XML: &str = r#"<cas:serviceResponse xmlns:cas="http://www.yale.edu/tp/cas"><cas:authenticationSuccess><cas:user>123</cas:user><cas:attributes><cas:userName>测试用户</cas:userName><cas:email>student@example.org</cas:email></cas:attributes></cas:authenticationSuccess></cas:serviceResponse>"#;
 
-fn config() -> Config {
+fn config_values() -> serde_json::Value {
     let mut value: serde_json::Value = serde_json::from_str(include_str!("../config.example.json")).unwrap();
     value["expected_client_id"] = json!(CLIENT);
     value["expected_client_secret_sha256"] = json!(hex::encode(Sha256::digest(SECRET.as_bytes())));
@@ -21,24 +21,46 @@ fn config() -> Config {
     value["xml_blocking_threshold_bytes"] = json!(128);
     value["token_store_capacity"] = json!(8192);
     value["token_store_max_bytes"] = json!(8 * 1024 * 1024);
-    Config::from_value(value).unwrap()
+    value
 }
 
-async fn make_app_with_state() -> (Router, Arc<AppState>, tokio::task::JoinHandle<()>) {
-    let mock = Router::new().route("/validate", get(|Query(q): Query<HashMap<String, String>>| async move {
-        if q.get("service").map(String::as_str) != Some(config().service_url.as_str()) {
-            return (StatusCode::BAD_REQUEST, "invalid service");
-        }
-        match q.get("ticket").map(String::as_str) {
-            Some("ST-test") => (StatusCode::OK, XML),
-            _ => (StatusCode::OK, r#"<cas:serviceResponse xmlns:cas="http://www.yale.edu/tp/cas"><cas:authenticationFailure code="INVALID_TICKET"/></cas:serviceResponse>"#),
+fn config() -> Config {
+    Config::from_value(config_values()).unwrap()
+}
+
+async fn make_app_for(config: Config) -> (Router, Arc<AppState>, tokio::task::JoinHandle<()>) {
+    let expected_service = config.service_url.clone();
+    let bound = config.bind_service_to_flow;
+    let mock = Router::new().route("/validate", get(move |Query(q): Query<HashMap<String, String>>| {
+        let expected_service = expected_service.clone();
+        async move {
+            let Some(service) = q.get("service") else { return (StatusCode::BAD_REQUEST, "missing service") };
+            let Some(ticket) = q.get("ticket") else { return (StatusCode::BAD_REQUEST, "missing ticket") };
+            let accepted = if bound {
+                let Ok(url) = Url::parse(service) else { return (StatusCode::BAD_REQUEST, "invalid service") };
+                url.query_pairs().find(|(name, _)| name == "bridge_flow").is_some_and(|(_, nonce)| {
+                    *service == with_query(&expected_service, &[("bridge_flow", nonce.as_ref())])
+                        && *ticket == format!("ST-{nonce}")
+                })
+            } else {
+                *service == expected_service && ticket == "ST-test"
+            };
+            if accepted {
+                (StatusCode::OK, XML)
+            } else {
+                (StatusCode::OK, r#"<cas:serviceResponse xmlns:cas="http://www.yale.edu/tp/cas"><cas:authenticationFailure code="INVALID_TICKET"/></cas:serviceResponse>"#)
+            }
         }
     }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap(); });
-    let state = Arc::new(AppState::new(config().with_test_upstream(format!("http://{address}/validate"))).unwrap());
+    let state = Arc::new(AppState::new(config.with_test_upstream(format!("http://{address}/validate"))).unwrap());
     (router(Arc::clone(&state)), state, server)
+}
+
+async fn make_app_with_state() -> (Router, Arc<AppState>, tokio::task::JoinHandle<()>) {
+    make_app_for(config()).await
 }
 
 async fn make_app() -> (Router, tokio::task::JoinHandle<()>) {
@@ -81,7 +103,14 @@ fn callback_request(cookie: &str, ticket: &str) -> Request {
 }
 
 fn token_request(code: &str, callback: &str, basic: bool) -> Request {
+    token_request_with_verifier(code, callback, basic, None)
+}
+
+fn token_request_with_verifier(code: &str, callback: &str, basic: bool, verifier: Option<&str>) -> Request {
     let mut pairs = vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", callback)];
+    if let Some(verifier) = verifier {
+        pairs.push(("code_verifier", verifier));
+    }
     let mut builder = Request::builder().method(Method::POST).uri("/token")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded; charset=utf-8");
     if basic {
@@ -171,20 +200,155 @@ async fn authorization_code_is_bound_to_redirect() {
     let response = send(&app, token_request(&code, &config().callbacks[1], false)).await;
     assert_eq!(body(response).await["error"], "invalid_grant");
     let response = send(&app, token_request(&code, &config().callbacks[0], false)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let response = send(&app, token_request(&code, &config().callbacks[0], false)).await;
     assert_eq!(body(response).await["error"], "invalid_or_expired_codes");
     server.abort();
 }
 
 #[test]
 fn form_and_basic_auth() {
-    assert!(parse_params(b"a=1&%61=2", config().max_form_bytes).is_err());
-    assert!(parse_params(b"a=1&a=", config().max_form_bytes).is_err());
-    assert!(parse_params(&[0xff], config().max_form_bytes).is_err());
-    let form = parse_params(b"client_id=example-client&client_secret=a%2Bb%3Asecret", config().max_form_bytes).unwrap();
+    assert!(parse_params(b"a=1&%61=2", config().max_form_bytes, config().max_parameters).is_err());
+    assert!(parse_params(b"a=1&a=", config().max_form_bytes, config().max_parameters).is_err());
+    assert!(parse_params(&[0xff], config().max_form_bytes, config().max_parameters).is_err());
+    for malformed in [b"a=%FF".as_slice(), b"a=%", b"a=%G0", b"a=%C0%AF", b"=empty"] {
+        assert!(parse_params(malformed, 1024, 64).is_err());
+    }
+    assert!(parse_params(b"a=1&b=2", 1024, 1).is_err());
+    let params = parse_params(b"state=%E6%B5%8B%E8%AF%95+%2B%26", 1024, 64).unwrap();
+    assert_eq!(param(&params, "state"), "测试 +&");
+    let form = parse_params(b"client_id=example-client&client_secret=a%2Bb%3Asecret", config().max_form_bytes, config().max_parameters).unwrap();
     assert!(authenticate(&config(), &form, &HeaderMap::new()).is_ok());
     let mut headers = HeaderMap::new();
     headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic !!!"));
     assert!(authenticate(&config(), &form, &headers).is_err());
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("example-client:a%2Bb%3Asecret"))).unwrap());
+    assert!(authenticate(&config(), &form, &headers).is_err());
+    let form = parse_params(b"client_id=wrong", 1024, 64).unwrap();
+    assert!(authenticate(&config(), &form, &headers).is_err());
+    let empty = parse_params(b"", 1024, 64).unwrap();
+    assert!(authenticate(&config(), &empty, &headers).is_ok());
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("example-client:%FF"))).unwrap());
+    assert!(authenticate(&config(), &empty, &headers).is_err());
+}
+
+#[test]
+fn redirect_query_delimiters_preserve_existing_values() {
+    assert_eq!(with_query("https://example.invalid/callback?x=?", &[("code", "a")]),
+        "https://example.invalid/callback?x=?&code=a");
+    assert_eq!(with_query("https://example.invalid/callback?", &[("code", "a")]),
+        "https://example.invalid/callback?code=a");
+}
+
+fn code_from_response(response: Response) -> String {
+    assert_eq!(response.status(), StatusCode::FOUND);
+    Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap()
+        .query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned()
+}
+
+#[tokio::test]
+async fn pkce_s256_and_downgrade_protection() {
+    let mut values = config_values();
+    values["require_pkce"] = json!(true);
+    let (app, _, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let callback = config().callbacks[0].clone();
+    let base = auth_uri(&callback);
+    assert_eq!(send(&app, get_request(&base)).await.status(), StatusCode::BAD_REQUEST);
+    let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let invalid = format!("{base}&code_challenge={challenge}&code_challenge_method=plain");
+    assert_eq!(send(&app, get_request(&invalid)).await.status(), StatusCode::BAD_REQUEST);
+    let invalid = format!("{base}&code_challenge=x&code_challenge_method=S256");
+    assert_eq!(send(&app, get_request(&invalid)).await.status(), StatusCode::BAD_REQUEST);
+    let uri = format!("{base}&code_challenge={challenge}&code_challenge_method=S256");
+    let response = send(&app, get_request(&uri)).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let code = code_from_response(send(&app, callback_request(&cookie, "ST-test")).await);
+    assert_eq!(body(send(&app, token_request(&code, &callback, true)).await).await["error"], "invalid_grant");
+    let wrong = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let request = token_request_with_verifier(&code, &callback, true, Some(wrong));
+    assert_eq!(body(send(&app, request).await).await["error"], "invalid_grant");
+    let request = token_request_with_verifier(&code, &callback, true, Some(verifier));
+    let response = send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::PRAGMA], "no-cache");
+    let request = token_request_with_verifier(&code, &callback, true, Some(verifier));
+    assert_eq!(send(&app, request).await.status(), StatusCode::BAD_REQUEST);
+    server.abort();
+
+    let (app, server) = make_app().await;
+    let cookie = authorize(&app).await;
+    let code = code_from_response(send(&app, callback_request(&cookie, "ST-test")).await);
+    let request = token_request_with_verifier(&code, &callback, true, Some(verifier));
+    assert_eq!(body(send(&app, request).await).await["error"], "invalid_grant");
+    assert_eq!(send(&app, token_request(&code, &callback, true)).await.status(), StatusCode::OK);
+    server.abort();
+}
+
+async fn bound_authorize(app: &Router, callback: &str) -> (String, String) {
+    let response = send(app, get_request(&auth_uri(callback))).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let cookie = response.headers()[header::SET_COOKIE].to_str().unwrap().split(';').next().unwrap().to_owned();
+    let location = Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let service = location.query_pairs().find(|(name, _)| name == "service").unwrap().1;
+    let service = Url::parse(service.as_ref()).unwrap();
+    let nonce = service.query_pairs().find(|(name, _)| name == "bridge_flow").unwrap().1.into_owned();
+    (cookie, nonce)
+}
+
+fn bound_callback(cookie: &str, ticket: &str, nonce: &str) -> Request {
+    Request::builder().uri(with_query("/cas-callback", &[("ticket", ticket), ("bridge_flow", nonce)]))
+        .header(header::COOKIE, cookie).body(Body::empty()).unwrap()
+}
+
+#[tokio::test]
+async fn cas_service_binding_prevents_cross_flow_ticket_use() {
+    let mut values = config_values();
+    values["bind_service_to_flow"] = json!(true);
+    let (app, _, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let callback = config().callbacks[0].clone();
+    let (cookie_a, nonce_a) = bound_authorize(&app, &callback).await;
+    let (cookie_b, nonce_b) = bound_authorize(&app, &callback).await;
+    assert_ne!(nonce_a, nonce_b);
+    assert!(!cookie_a.ends_with(&nonce_a));
+    let ticket_a = format!("ST-{nonce_a}");
+    let response = send(&app, bound_callback(&cookie_b, &ticket_a, &nonce_a)).await;
+    assert_eq!(body(response).await["error"], "invalid_cas_flow");
+    let response = send(&app, bound_callback(&cookie_b, &ticket_a, &nonce_b)).await;
+    assert_eq!(body(response).await["error"], "cas_INVALID_TICKET");
+    let response = send(&app, bound_callback(&cookie_a, &ticket_a, &nonce_a)).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    server.abort();
+}
+
+#[tokio::test]
+async fn full_token_store_preserves_code_until_retry() {
+    let mut values = config_values();
+    values["token_store_capacity"] = json!(1);
+    let (app, state, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let existing = state.tokens.insert(Bytes::from_static(b"existing"), 8).unwrap();
+    let cookie = authorize(&app).await;
+    let code = code_from_response(send(&app, callback_request(&cookie, "ST-test")).await);
+    let callback = config().callbacks[0].clone();
+    let response = send(&app, token_request(&code, &callback, true)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    state.tokens.take(&existing).unwrap();
+    let response = send(&app, token_request(&code, &callback, true)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(send(&app, token_request(&code, &callback, true)).await.status(), StatusCode::BAD_REQUEST);
+    server.abort();
+}
+
+#[tokio::test]
+async fn missing_secret_does_not_start_login() {
+    let mut values = config_values();
+    values["expected_client_secret_sha256"] = json!("");
+    let (app, _, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let response = send(&app, get_request(&auth_uri(&config().callbacks[0]))).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body(response).await["error"], "bridge_not_configured");
+    server.abort();
 }
 
 #[tokio::test]
@@ -201,6 +365,48 @@ async fn overload_preserves_browser_session_and_health() {
     drop(all_requests);
     assert_eq!(send(&app, callback_request(&cookie, "ST-test")).await.status(), StatusCode::FOUND);
     server.abort();
+}
+
+#[tokio::test]
+async fn real_http_server_bounds_connections_and_header_reads() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(AppState::new(config()).unwrap());
+    let limits = server::Limits {
+        connections: 1,
+        header_timeout: Duration::from_millis(700),
+        header_bytes: 8192,
+        shutdown_timeout: Duration::from_secs(2),
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(server::serve(listener, router(state), limits, async {
+        let _ = stopped.await;
+    }));
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled.write_all(b"GET /health HTTP/1.1\r\nHost: localhost").await.unwrap();
+
+    let mut next = TcpStream::connect(addr).await.unwrap();
+    next.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+    let mut first_byte = [0u8; 1];
+    assert!(tokio::time::timeout(Duration::from_millis(50), next.read(&mut first_byte)).await.is_err());
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), next.read_to_end(&mut response)).await.unwrap().unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    drop(stalled);
+
+    let mut oversized = TcpStream::connect(addr).await.unwrap();
+    let mut header = b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Large: ".to_vec();
+    header.extend(std::iter::repeat_n(b'x', 16_384));
+    header.extend_from_slice(b"\r\n\r\n");
+    oversized.write_all(&header).await.unwrap();
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(4), oversized.read_to_end(&mut response)).await.unwrap();
+    assert!(response.starts_with(b"HTTP/1.1 431"));
+
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(4), task).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

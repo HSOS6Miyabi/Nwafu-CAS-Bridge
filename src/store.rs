@@ -92,25 +92,24 @@ impl<T> Store<T> {
         if weight > self.byte_capacity {
             return Err(Failure::busy());
         }
-        let mut reclaimed = false;
+        // Reserve capacity before touching the map, including on rejected insertions.
+        if !self.reserve(weight) {
+            self.purge_and_next();
+            if !self.reserve(weight) {
+                return Err(Failure::busy());
+            }
+        }
         loop {
             let mut key = [0u8; 32];
-            getrandom::getrandom(&mut key).map_err(|_| Failure::unavailable())?;
+            if getrandom::getrandom(&mut key).is_err() {
+                self.release(1, weight);
+                return Err(Failure::unavailable());
+            }
             let mut shard = self.shard(&key).lock();
             let was_empty = shard.entries.is_empty();
             let MapEntry::Vacant(entry) = shard.entries.entry(key) else {
                 continue;
             };
-            if !self.reserve(weight) {
-                drop(shard);
-                if reclaimed {
-                    return Err(Failure::busy());
-                }
-                // Reclaim expired entries even if the timer task has not run yet.
-                self.purge_and_next();
-                reclaimed = true;
-                continue;
-            }
             let expires = Instant::now() + self.ttl;
             entry.insert(Entry { expires, value, weight });
             shard.expiry.insert((expires, key));
@@ -122,10 +121,22 @@ impl<T> Store<T> {
         }
     }
 
-    pub(crate) fn take(&self, encoded: &str) -> Result<T, Failure> {
+    // Run a synchronous validation or transfer before consuming the entry.
+    // The callback must not re-enter this store. A failure preserves a valid entry.
+    pub(crate) fn consume_with<R>(
+        &self,
+        encoded: &str,
+        action: impl FnOnce(&T) -> Result<R, Failure>,
+    ) -> Result<(T, R), Failure> {
         let key = decode_key(encoded).ok_or(self.invalid)?;
         let mut shard = self.shard(&key).lock();
-        let entry = shard.remove(&key).ok_or(self.invalid)?;
+        let entry = shard.entries.get(&key).ok_or(self.invalid)?;
+        let outcome = if entry.expires <= Instant::now() {
+            None
+        } else {
+            Some(action(&entry.value)?)
+        };
+        let entry = shard.remove(&key).expect("entry exists while shard is locked");
         self.release(1, entry.weight);
         let empty = shard.entries.is_empty();
         shard.release_empty_capacity();
@@ -133,10 +144,23 @@ impl<T> Store<T> {
         if empty {
             self.changed.notify_one();
         }
-        if entry.expires <= Instant::now() {
-            return Err(self.invalid);
+        match outcome {
+            Some(result) => Ok((entry.value, result)),
+            None => Err(self.invalid),
         }
-        Ok(entry.value)
+    }
+
+    pub(crate) fn take_if(
+        &self,
+        encoded: &str,
+        validate: impl FnOnce(&T) -> Result<(), Failure>,
+    ) -> Result<T, Failure> {
+        self.consume_with(encoded, validate).map(|(value, ())| value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take(&self, encoded: &str) -> Result<T, Failure> {
+        self.take_if(encoded, |_| Ok(()))
     }
 
     // Return the next expiration, removing at most one bounded batch per shard.
@@ -214,7 +238,7 @@ impl<T: Clone> Store<T> {
     }
 }
 
-fn decode_key(value: &str) -> Option<Key> {
+pub(crate) fn decode_key(value: &str) -> Option<Key> {
     if value.len() != 43 {
         return None;
     }
@@ -263,6 +287,24 @@ mod tests {
         assert_eq!(s.take(&a).unwrap(), 1);
         assert!(s.insert(2, 8).is_ok());
         assert_eq!(s.bytes.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn failed_transfer_preserves_entry_and_budget() {
+        let source = store(Duration::from_secs(60), 1);
+        let destination = store(Duration::from_secs(60), 1);
+        let code = source.insert(42, 4).unwrap();
+        let existing = destination.insert(7, 4).unwrap();
+        let transfer = || source.consume_with(&code, |value| destination.insert(*value, 4));
+        assert_eq!(transfer().unwrap_err().code, "bridge_busy");
+        assert_eq!(source.len(), 1);
+        assert_eq!(source.bytes.load(Ordering::Relaxed), 4);
+        assert_eq!(source.get(&code).unwrap(), 42);
+        destination.take(&existing).unwrap();
+        let (_, token) = transfer().unwrap();
+        assert_eq!(destination.get(&token).unwrap(), 42);
+        assert!(source.get(&code).is_err());
+        assert_eq!(source.bytes.load(Ordering::Relaxed), 0);
     }
 
     #[test]

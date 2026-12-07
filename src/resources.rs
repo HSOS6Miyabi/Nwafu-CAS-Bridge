@@ -7,7 +7,7 @@ use std::{
 
 const MIB: usize = 1024 * 1024;
 const AUTO_FIELDS: &[&str] = &[
-    "worker_threads", "blocking_threads", "request_limit", "validation_limit",
+    "worker_threads", "blocking_threads", "request_limit", "validation_limit", "connection_limit",
     "pool_max_idle_per_host", "store_shards", "flow_store_capacity",
     "code_store_capacity", "token_store_capacity", "flow_store_max_bytes",
     "code_store_max_bytes", "token_store_max_bytes",
@@ -39,9 +39,10 @@ fn v2_cpu(value: &str) -> Option<usize> {
 }
 
 fn memory_limit(value: &str) -> Option<usize> {
-    let bytes = positive(value)?;
+    let bytes = value.trim().parse::<u64>().ok()?;
     // cgroup v1 represents unlimited memory with a very large sentinel.
-    (bytes < (1u64 << 60) as usize || usize::BITS < 64).then_some(bytes)
+    if bytes >= (1u64 << 60) { return None; }
+    usize::try_from(bytes).ok()
 }
 
 fn min_limit(current: &mut usize, candidate: Option<usize>) {
@@ -64,6 +65,9 @@ fn mount_path(value: &str) -> PathBuf {
 }
 
 fn group_dir(mount: &Path, root: &Path, group: &Path) -> Option<PathBuf> {
+    if group.components().any(|part| matches!(part, std::path::Component::ParentDir)) {
+        return None;
+    }
     if let Ok(relative) = group.strip_prefix(root) {
         return Some(mount.join(relative));
     }
@@ -177,8 +181,8 @@ pub(crate) fn resolve(values: &mut Map<String, Value>, resources: Resources) {
         .min((memory / (16 * MIB)).max(1)).clamp(1, 64));
 
     let form = number(values, "max_form_bytes", 65_536).max(1);
-    let state = number(values, "max_state_bytes", 4096).max(1);
-    let profile = number(values, "max_profile_bytes", 16_384).max(1);
+    let state = number(values, "max_state_bytes", 4096).max(1).saturating_add(75);
+    let profile = number(values, "max_profile_bytes", 16_384).max(1).saturating_add(32);
     let xml = number(values, "max_xml_bytes", MIB).max(1);
     let nodes = number(values, "max_xml_nodes", 32_768).max(1);
     let request_cost = form.saturating_mul(2).saturating_add(64 * 1024);
@@ -186,6 +190,11 @@ pub(crate) fn resolve(values: &mut Map<String, Value>, resources: Resources) {
         .min((memory / 8 / request_cost).max(1)).clamp(1, 4096);
     set_auto(values, "request_limit", request_limit);
     let request_limit = number(values, "request_limit", request_limit).max(1);
+    let header_bytes = number(values, "max_header_bytes", 65_536).max(8192);
+    let connection_cost = header_bytes.saturating_add(32 * 1024);
+    let connection_limit = request_limit.saturating_mul(2)
+        .min((memory / 8 / connection_cost).max(1)).clamp(1, 8192);
+    set_auto(values, "connection_limit", connection_limit);
     let validation_cost = xml.saturating_mul(2)
         .saturating_add(nodes.saturating_mul(192)).saturating_add(256 * 1024);
     let validation_limit = workers.saturating_mul(32)
@@ -225,6 +234,8 @@ mod tests {
         assert_eq!(cpu_quota("-1", "100000"), None);
         assert_eq!(cpu_quota("100000", "0"), None);
         assert_eq!(memory_limit("max"), None);
+        assert_eq!(memory_limit("0"), Some(0));
+        assert_eq!(memory_limit("9223372036854771712"), None);
         assert_eq!(memory_limit("67108864"), Some(64 * MIB));
     }
 
@@ -236,6 +247,7 @@ mod tests {
             Some(mount.join("child")));
         assert_eq!(group_dir(mount, Path::new("/docker/container"), Path::new("/")),
             Some(mount.to_owned()));
+        assert_eq!(group_dir(mount, Path::new("/"), Path::new("/../escape")), None);
         let mut paths = Vec::new();
         ancestors(&mount.join("a/b"), mount, |p| paths.push(p.to_owned()));
         assert_eq!(paths, [mount.join("a/b"), mount.join("a"), mount.to_owned()]);
@@ -247,6 +259,7 @@ mod tests {
         resolve(&mut small, Resources { cpus: 1, memory_bytes: 64 * MIB });
         assert_eq!(small["worker_threads"], json!(1));
         assert_eq!(small["validation_limit"], json!(1));
+        assert!(small["connection_limit"].as_u64().unwrap() > 0);
         let mut large = Map::new();
         resolve(&mut large, Resources { cpus: 8, memory_bytes: 2 * 1024 * MIB });
         assert_eq!(large["worker_threads"], json!(8));

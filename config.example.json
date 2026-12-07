@@ -39,5 +39,12 @@
   "blocking_threads": "auto",
   "blocking_thread_keep_alive_seconds": 5,
   "pool_idle_timeout_seconds": 30,
-  "xml_blocking_threshold_bytes": 32768
+  "xml_blocking_threshold_bytes": 32768,
+  "require_pkce": false,
+  "bind_service_to_flow": false,
+  "connection_limit": "auto",
+  "header_timeout_seconds": 15,
+  "max_header_bytes": 65536,
+  "shutdown_timeout_seconds": 15,
+  "max_parameters": 64
 }

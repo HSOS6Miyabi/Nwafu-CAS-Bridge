@@ -1,6 +1,7 @@
 mod cas;
 mod config;
 mod resources;
+mod server;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -12,8 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json, Router,
 };
-use base64::{engine::general_purpose::STANDARD, Engine as _};
-use percent_encoding::percent_decode_str;
+use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine as _};
 use config::Config;
 use serde::Serialize;
 #[cfg(test)]
@@ -98,11 +98,14 @@ pub(crate) struct Profile {
 struct Flow {
     callback: usize,
     state: String,
+    service_nonce: Option<String>,
+    challenge: Option<[u8; 32]>,
 }
 
 struct Grant {
     callback: usize,
     profile: Bytes,
+    challenge: Option<[u8; 32]>,
 }
 
 #[derive(Serialize)]
@@ -130,6 +133,7 @@ pub(crate) struct AppState {
     validation_slots: Arc<Semaphore>,
     request_slots: Semaphore,
     validate_url: Url,
+    static_validate_url: Url,
     login_location: HeaderValue,
     cookie_suffix: String,
     clear_cookie: HeaderValue,
@@ -149,8 +153,9 @@ impl AppState {
             .pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_seconds))
             .pool_max_idle_per_host(config.pool_max_idle_per_host)
             .build()?;
-        let mut validate_url = Url::parse(&config.validate_url)?;
-        validate_url.query_pairs_mut().append_pair("service", &config.service_url);
+        let validate_url = Url::parse(&config.validate_url)?;
+        let mut static_validate_url = validate_url.clone();
+        static_validate_url.query_pairs_mut().append_pair("service", &config.service_url);
         let login_location = HeaderValue::from_str(&with_query(&config.login_url, &[("service", &config.service_url)]))?;
         let cookie_suffix = format!("; Path={}; HttpOnly; Secure; SameSite=Lax; Max-Age={}", config.cookie_path, config.flow_ttl_seconds);
         let clear_cookie = HeaderValue::from_str(&format!("{}=; Path={}; HttpOnly; Secure; SameSite=Lax; Max-Age=0", config.flow_cookie, config.cookie_path))?;
@@ -167,6 +172,7 @@ impl AppState {
             config,
             http,
             validate_url,
+            static_validate_url,
             login_location,
             cookie_suffix,
             clear_cookie,
@@ -190,15 +196,55 @@ impl AppState {
 
 type Params<'a> = HashMap<Cow<'a, str>, Cow<'a, str>>;
 
-fn parse_params(input: &[u8], max_bytes: usize) -> Result<Params<'_>, Failure> {
-    if input.len() > max_bytes || std::str::from_utf8(input).is_err() {
-        return Err(Failure::bad("invalid_request"));
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_component(input: &[u8]) -> Result<Cow<'_, str>, Failure> {
+    let invalid = Failure::bad("invalid_request");
+    if !input.iter().any(|b| matches!(*b, b'%' | b'+')) {
+        return std::str::from_utf8(input).map(Cow::Borrowed).map_err(|_| invalid);
+    }
+    let mut output = Vec::with_capacity(input.len());
+    let mut bytes = input.iter().copied();
+    while let Some(byte) = bytes.next() {
+        match byte {
+            b'+' => output.push(b' '),
+            b'%' => {
+                let high = bytes.next().and_then(hex_digit).ok_or(invalid)?;
+                let low = bytes.next().and_then(hex_digit).ok_or(invalid)?;
+                output.push((high << 4) | low);
+            }
+            _ => output.push(byte),
+        }
+    }
+    String::from_utf8(output).map(Cow::Owned).map_err(|_| invalid)
+}
+
+fn parse_params(input: &[u8], max_bytes: usize, max_parameters: usize) -> Result<Params<'_>, Failure> {
+    let invalid = Failure::bad("invalid_request");
+    if input.len() > max_bytes {
+        return Err(invalid);
     }
     let mut result = HashMap::new();
-    for (key, value) in url::form_urlencoded::parse(input) {
+    for pair in input.split(|b| *b == b'&').filter(|pair| !pair.is_empty()) {
+        if result.len() >= max_parameters {
+            return Err(invalid);
+        }
+        let mut fields = pair.splitn(2, |b| *b == b'=');
+        let key = decode_component(fields.next().unwrap_or_default())?;
+        let value = decode_component(fields.next().unwrap_or_default())?;
+        if key.is_empty() {
+            return Err(invalid);
+        }
         match result.entry(key) {
             Entry::Vacant(entry) => { entry.insert(value); }
-            Entry::Occupied(_) => return Err(Failure::bad("invalid_request")),
+            Entry::Occupied(_) => return Err(invalid),
         }
     }
     Ok(result)
@@ -217,15 +263,6 @@ fn auth_header(headers: &HeaderMap, error: Failure) -> Result<Option<&str>, Fail
     Ok(value)
 }
 
-fn decode_basic_component(value: &str) -> Cow<'_, str> {
-    if value.contains('+') {
-        let replaced = value.replace('+', " ");
-        Cow::Owned(percent_decode_str(&replaced).decode_utf8_lossy().into_owned())
-    } else {
-        percent_decode_str(value).decode_utf8_lossy()
-    }
-}
-
 fn authenticate(config: &Config, form: &Params<'_>, headers: &HeaderMap) -> Result<(), Failure> {
     let error = Failure::invalid_client();
     if let Some(value) = auth_header(headers, error)? {
@@ -236,8 +273,13 @@ fn authenticate(config: &Config, form: &Params<'_>, headers: &HeaderMap) -> Resu
         let bytes = STANDARD.decode(encoded).map_err(|_| error)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| error)?;
         let (id, secret) = text.split_once(':').ok_or(error)?;
-        let client = decode_basic_component(id);
-        let secret = decode_basic_component(secret);
+        let client = decode_component(id.as_bytes()).map_err(|_| error)?;
+        let secret = decode_component(secret.as_bytes()).map_err(|_| error)?;
+        if form.contains_key("client_secret")
+            || form.get("client_id").is_some_and(|body_id| body_id.as_ref() != client.as_ref())
+        {
+            return Err(error);
+        }
         check_credentials(config, &client, &secret)
     } else {
         check_credentials(config, param(form, "client_id"), param(form, "client_secret"))
@@ -246,7 +288,7 @@ fn authenticate(config: &Config, form: &Params<'_>, headers: &HeaderMap) -> Resu
 
 fn check_credentials(config: &Config, client: &str, secret: &str) -> Result<(), Failure> {
     let digest = Sha256::digest(secret.as_bytes());
-    if client != config.expected_client_id
+    if client != config.expected_client_id || secret.is_empty()
         || !config.secret_digest.as_ref().is_some_and(|expected| {
             bool::from(digest.as_slice().ct_eq(expected.as_slice()))
         })
@@ -254,6 +296,41 @@ fn check_credentials(config: &Config, client: &str, secret: &str) -> Result<(), 
         return Err(Failure::invalid_client());
     }
     Ok(())
+}
+
+fn challenge_from_request(config: &Config, query: &Params<'_>) -> Result<Option<[u8; 32]>, Failure> {
+    let invalid = Failure::bad("invalid_authorization_request");
+    match query.get("code_challenge") {
+        Some(challenge) if param(query, "code_challenge_method") == "S256" => {
+            store::decode_key(challenge).map(Some).ok_or(invalid)
+        }
+        None if !config.require_pkce && !query.contains_key("code_challenge_method") => Ok(None),
+        _ => Err(invalid),
+    }
+}
+
+fn verify_challenge(challenge: Option<&[u8; 32]>, form: &Params<'_>) -> Result<(), Failure> {
+    let invalid = Failure::bad("invalid_grant");
+    match (challenge, form.get("code_verifier")) {
+        (None, None) => Ok(()),
+        (Some(expected), Some(verifier))
+            if (43..=128).contains(&verifier.len())
+                && verifier.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) =>
+        {
+            if bool::from(Sha256::digest(verifier.as_bytes()).as_slice().ct_eq(expected.as_slice())) {
+                Ok(())
+            } else {
+                Err(invalid)
+            }
+        }
+        _ => Err(invalid),
+    }
+}
+
+fn new_service_nonce() -> Result<String, Failure> {
+    let mut nonce = [0u8; 32];
+    getrandom::getrandom(&mut nonce).map_err(|_| Failure::unavailable())?;
+    Ok(URL_SAFE_NO_PAD.encode(nonce))
 }
 
 fn json_response<T: Serialize>(status: StatusCode, value: T) -> Response {
@@ -273,12 +350,10 @@ fn with_query(base: &str, params: &[(&str, &str)]) -> String {
     let query = url::form_urlencoded::Serializer::new(String::new())
         .extend_pairs(params.iter().copied())
         .finish();
-    let separator = if base.ends_with('?') || (base.ends_with('&') && base.contains('?')) {
-        ""
-    } else if base.contains('?') {
-        "&"
-    } else {
-        "?"
+    let separator = match base.split_once('?') {
+        None => "?",
+        Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+        Some(_) => "&",
     };
     format!("{base}{separator}{query}")
 }
@@ -315,11 +390,11 @@ fn find_flow_cookie<'a>(headers: &'a HeaderMap, name_expected: &str) -> Result<&
 
 async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Result<Response, Failure> {
     if request.method() == Method::GET && request.uri().path() == "/health" {
-        parse_params(request.uri().query().unwrap_or("").as_bytes(), state.config.max_form_bytes)?;
+        parse_params(request.uri().query().unwrap_or("").as_bytes(), state.config.max_form_bytes, state.config.max_parameters)?;
         return Ok(json_bytes_response(state.health_body.clone()));
     }
     let _request_permit = state.request_slots.try_acquire().map_err(|_| Failure::busy())?;
-    let query = parse_params(request.uri().query().unwrap_or("").as_bytes(), state.config.max_form_bytes)?;
+    let query = parse_params(request.uri().query().unwrap_or("").as_bytes(), state.config.max_form_bytes, state.config.max_parameters)?;
     match (request.method(), request.uri().path()) {
         (&Method::GET, "/authorize") => {
             let redirect_uri = param(&query, "redirect_uri");
@@ -332,8 +407,27 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Resul
                 return Err(Failure::bad("invalid_authorization_request"));
             }
             let callback = callback.ok_or(Failure::bad("invalid_authorization_request"))?;
-            let flow = state.flows.insert(Flow { callback, state: oauth_state.to_owned() }, oauth_state.len())?;
-            Ok(redirect(state.login_location.clone(), state.session_cookie(&flow)?))
+            let challenge = challenge_from_request(&state.config, &query)?;
+            if state.config.secret_digest.is_none() {
+                return Err(Failure::new("bridge_not_configured", StatusCode::SERVICE_UNAVAILABLE));
+            }
+            let service_nonce = if state.config.bind_service_to_flow {
+                Some(new_service_nonce()?)
+            } else {
+                None
+            };
+            let location = match service_nonce.as_deref() {
+                Some(nonce) => {
+                    let service = with_query(&state.config.service_url, &[("bridge_flow", nonce)]);
+                    HeaderValue::from_str(&with_query(&state.config.login_url, &[("service", &service)]))
+                        .map_err(|_| Failure::unavailable())?
+                }
+                None => state.login_location.clone(),
+            };
+            let weight = oauth_state.len() + service_nonce.as_ref().map_or(0, String::len)
+                + challenge.as_ref().map_or(0, |value| value.len());
+            let flow = state.flows.insert(Flow { callback, state: oauth_state.to_owned(), service_nonce, challenge }, weight)?;
+            Ok(redirect(location, state.session_cookie(&flow)?))
         }
         (&Method::GET, "/cas-callback") => {
             let cookie = find_flow_cookie(request.headers(), &state.config.flow_cookie)?;
@@ -341,10 +435,16 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Resul
             cas::check_ticket(&state.config, ticket)?;
             // An overloaded upstream must not consume a browser session.
             let permit = Arc::clone(&state.validation_slots).try_acquire_owned().map_err(|_| Failure::busy())?;
-            let Flow { callback, state: oauth_state } = state.flows.take(cookie)?;
-            let profile = cas::validate_ticket(&state, ticket, permit).await?;
-            let weight = profile.len();
-            let code = state.codes.insert(Grant { callback, profile }, weight)?;
+            let Flow { callback, state: oauth_state, service_nonce, challenge } = state.flows.take_if(cookie, |flow| {
+                if flow.service_nonce.as_deref() != query.get("bridge_flow").map(|value| value.as_ref()) {
+                    return Err(Failure::bad("invalid_cas_flow"));
+                }
+                Ok(())
+            })?;
+            let service = service_nonce.as_deref().map(|nonce| with_query(&state.config.service_url, &[("bridge_flow", nonce)]));
+            let profile = cas::validate_ticket(&state, ticket, service.as_deref(), permit).await?;
+            let weight = profile.len() + challenge.as_ref().map_or(0, |value| value.len());
+            let code = state.codes.insert(Grant { callback, profile, challenge }, weight)?;
             let location = HeaderValue::from_str(&with_query(&state.config.callbacks[callback], &[("code", &code), ("state", &oauth_state)]))
                 .map_err(|_| Failure::unavailable())?;
             Ok(redirect(location, state.clear_cookie.clone()))
@@ -382,20 +482,24 @@ async fn token(state: &AppState, request: Request) -> Result<Response, Failure> 
     if body.is_empty() {
         return Err(Failure::bad("invalid_request"));
     }
-    let form = parse_params(&body, state.config.max_form_bytes)?;
+    let form = parse_params(&body, state.config.max_form_bytes, state.config.max_parameters)?;
     authenticate(&state.config, &form, &parts.headers)?;
     if param(&form, "grant_type") != "authorization_code" {
         return Err(Failure::bad("unsupported_grant_type"));
     }
-    let grant = state.codes.take(param(&form, "code"))?;
-    if state.config.callbacks[grant.callback] != param(&form, "redirect_uri") {
-        return Err(Failure::bad("invalid_grant"));
-    }
-    let weight = grant.profile.len();
-    let token = state.tokens.insert(grant.profile, weight)?;
-    Ok(json_response(StatusCode::OK, TokenResponse {
+    // Lock ordering is authorization code -> access token; the reverse order is never used.
+    let (_, token) = state.codes.consume_with(param(&form, "code"), |grant| {
+        if state.config.callbacks[grant.callback] != param(&form, "redirect_uri") {
+            return Err(Failure::bad("invalid_grant"));
+        }
+        verify_challenge(grant.challenge.as_ref(), &form)?;
+        state.tokens.insert(grant.profile.clone(), grant.profile.len())
+    })?;
+    let mut response = json_response(StatusCode::OK, TokenResponse {
         access_token: token, token_type: "Bearer", expires_in: state.config.token_ttl_seconds,
-    }))
+    });
+    response.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(response)
 }
 
 fn router(state: Arc<AppState>) -> Router {
@@ -445,9 +549,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("unknown command".into());
     }
     let config = Config::load()?;
-    eprintln!("Resources: detected_cpus={} detected_memory_bytes={} worker_threads={} blocking_threads={} request_limit={} validation_limit={} store_shards={} flow_store_capacity={} code_store_capacity={} token_store_capacity={} flow_store_max_bytes={} code_store_max_bytes={} token_store_max_bytes={}",
+    eprintln!("Resources: detected_cpus={} detected_memory_bytes={} worker_threads={} blocking_threads={} request_limit={} connection_limit={} validation_limit={} store_shards={} flow_store_capacity={} code_store_capacity={} token_store_capacity={} flow_store_max_bytes={} code_store_max_bytes={} token_store_max_bytes={}",
         config.resources.cpus, config.resources.memory_bytes, config.worker_threads, config.blocking_threads,
-        config.request_limit, config.validation_limit, config.store_shards, config.flow_store_capacity,
+        config.request_limit, config.connection_limit, config.validation_limit, config.store_shards, config.flow_store_capacity,
         config.code_store_capacity, config.token_store_capacity, config.flow_store_max_bytes,
         config.code_store_max_bytes, config.token_store_max_bytes);
     let mut runtime = if config.worker_threads == 1 {
@@ -470,7 +574,8 @@ async fn serve(config: Config) -> Result<(), Box<dyn Error>> {
     let cleanup = tokio::spawn(async move { cleanup_state.expire().await });
     let listener = tokio::net::TcpListener::bind(listen_addr).await?;
     eprintln!("CAS bridge listening on {}", listener.local_addr()?);
-    let result = axum::serve(listener, router(state)).with_graceful_shutdown(shutdown_signal()).await;
+    let limits = server::Limits::from_config(&state.config);
+    let result = server::serve(listener, router(state), limits, shutdown_signal()).await;
     cleanup.abort();
     result?;
     Ok(())

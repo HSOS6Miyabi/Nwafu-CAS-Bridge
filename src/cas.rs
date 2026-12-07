@@ -1,22 +1,34 @@
 use crate::{config::Config, AppState, Failure, Profile};
 use axum::body::Bytes;
-use roxmltree::{Document, ParsingOptions};
-use std::{io::ErrorKind, path::Path, sync::Arc};
-use tokio::{io::AsyncWriteExt, sync::OwnedSemaphorePermit};
+use roxmltree::{Document, Node, ParsingOptions};
+use std::{borrow::Cow, io, path::Path, sync::Arc};
+use tokio::sync::OwnedSemaphorePermit;
 
 const CAS_NS: &str = "http://www.yale.edu/tp/cas";
 
 pub(crate) fn check_ticket(config: &Config, ticket: &str) -> Result<(), Failure> {
-    if !ticket.starts_with("ST-") || ticket.len() > config.max_ticket_bytes {
+    if !ticket.starts_with("ST-") || ticket.len() <= 3 || ticket.len() > config.max_ticket_bytes
+        || !ticket.bytes().all(|byte| byte.is_ascii_graphic())
+    {
         return Err(Failure::bad("invalid_cas_ticket"));
     }
     Ok(())
 }
 
-pub(crate) async fn validate_ticket(state: &Arc<AppState>, ticket: &str, permit: OwnedSemaphorePermit) -> Result<Bytes, Failure> {
+pub(crate) async fn validate_ticket(
+    state: &Arc<AppState>, ticket: &str, service: Option<&str>, permit: OwnedSemaphorePermit,
+) -> Result<Bytes, Failure> {
+    let validation_url = match service {
+        Some(service) => {
+            let mut url = state.validate_url.clone();
+            url.query_pairs_mut().append_pair("service", service);
+            url
+        }
+        None => state.static_validate_url.clone(),
+    };
     let mut response = state
         .http
-        .get(state.validate_url.clone())
+        .get(validation_url)
         .query(&[("ticket", ticket)])
         .send()
         .await
@@ -35,7 +47,7 @@ pub(crate) async fn validate_ticket(state: &Arc<AppState>, ticket: &str, permit:
         }
         data.extend_from_slice(&chunk);
     }
-    let (data, profile, _permit) = if data.len() >= state.config.xml_blocking_threshold_bytes {
+    let (data, profile, permit) = if data.len() >= state.config.xml_blocking_threshold_bytes {
         let worker = Arc::clone(state);
         tokio::task::spawn_blocking(move || {
             let profile = parse_validation(&data, &worker.config)?;
@@ -51,10 +63,35 @@ pub(crate) async fn validate_ticket(state: &Arc<AppState>, ticket: &str, permit:
     }
     if state.config.capture_cas_user.as_deref() == Some(profile.id.as_str()) {
         if let Some(dir) = &state.config.capture_directory {
-            capture_once(dir, &data).await?;
+            let dir = dir.clone();
+            let capture = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                capture_once(&dir, &data)
+            }).await;
+            if !matches!(capture, Ok(Ok(()))) {
+                eprintln!("CAS diagnostic capture failed");
+            }
         }
     }
     Ok(Bytes::from(serialized))
+}
+
+fn simple_text<'a, 'input: 'a>(node: Node<'a, 'input>) -> Option<Cow<'a, str>> {
+    let mut value = Cow::Borrowed("");
+    for child in node.children() {
+        if child.is_element() {
+            return None;
+        }
+        if child.is_text() {
+            let text = child.text().unwrap_or_default();
+            if value.is_empty() {
+                value = Cow::Borrowed(text);
+            } else {
+                value.to_mut().push_str(text);
+            }
+        }
+    }
+    Some(value)
 }
 
 pub(crate) fn parse_validation(data: &[u8], config: &Config) -> Result<Profile, Failure> {
@@ -80,12 +117,16 @@ pub(crate) fn parse_validation(data: &[u8], config: &Config) -> Result<Profile, 
     if !root.has_tag_name((CAS_NS, "serviceResponse")) {
         return Err(Failure::invalid_xml());
     }
-    let success = root.children().find(|n| n.has_tag_name((CAS_NS, "authenticationSuccess")));
-    let Some(success) = success else {
-        let code = root.children()
-            .find(|n| n.has_tag_name((CAS_NS, "authenticationFailure")))
-            .and_then(|n| n.attribute("code"));
-        return Err(Failure::bad(match code {
+    let mut outcomes = root.children().filter(|node| {
+        node.has_tag_name((CAS_NS, "authenticationSuccess"))
+            || node.has_tag_name((CAS_NS, "authenticationFailure"))
+    });
+    let success = outcomes.next().ok_or_else(Failure::invalid_xml)?;
+    if outcomes.next().is_some() {
+        return Err(Failure::invalid_xml());
+    }
+    if success.has_tag_name((CAS_NS, "authenticationFailure")) {
+        return Err(Failure::bad(match success.attribute("code") {
             Some("INVALID_TICKET") => "cas_INVALID_TICKET",
             Some("INVALID_SERVICE") => "cas_INVALID_SERVICE",
             Some("INVALID_REQUEST") => "cas_INVALID_REQUEST",
@@ -93,33 +134,50 @@ pub(crate) fn parse_validation(data: &[u8], config: &Config) -> Result<Profile, 
             Some("INVALID_PROXY_CALLBACK") => "cas_INVALID_PROXY_CALLBACK",
             _ => "cas_REJECTED",
         }));
-    };
-    let uid = success.children()
-        .find(|n| n.has_tag_name((CAS_NS, "user")))
-        .and_then(|n| n.text())
-        .unwrap_or("")
-        .trim();
+    }
+    let mut users = success.children().filter(|node| node.has_tag_name((CAS_NS, "user")));
+    let user = users.next().ok_or_else(|| Failure::new("cas_missing_user", axum::http::StatusCode::BAD_GATEWAY))?;
+    if users.next().is_some() {
+        return Err(Failure::invalid_xml());
+    }
+    let uid_text = simple_text(user).ok_or_else(Failure::invalid_xml)?;
+    let uid = uid_text.trim();
     if uid.is_empty() {
         return Err(Failure::new("cas_missing_user", axum::http::StatusCode::BAD_GATEWAY));
     }
+    if uid.chars().any(char::is_control) {
+        return Err(Failure::invalid_xml());
+    }
 
-    let (mut user_name, mut nick_name, mut cn, mut email, mut affiliation) = ("", "", "", "", "");
-    if let Some(attrs) = success.children().find(|n| n.has_tag_name((CAS_NS, "attributes"))) {
-        for node in attrs.children().filter(|n| n.is_element()) {
-            let text = node.text().unwrap_or("");
-            match node.tag_name().name() {
-                "userName" => user_name = text,
-                "nickName" => nick_name = text,
-                "cn" => cn = text,
-                "email" => email = text,
-                "memberOf" => affiliation = text,
+    let mut user_name = Cow::Borrowed("");
+    let mut nick_name = Cow::Borrowed("");
+    let mut cn = Cow::Borrowed("");
+    let mut email = Cow::Borrowed("");
+    let mut affiliation = Cow::Borrowed("");
+    let mut containers = success.children().filter(|node| node.has_tag_name((CAS_NS, "attributes")));
+    if let Some(attrs) = containers.next() {
+        if containers.next().is_some() {
+            return Err(Failure::invalid_xml());
+        }
+        for node in attrs.children().filter(|node| node.is_element()) {
+            let tag = node.tag_name();
+            if tag.namespace().is_some_and(|namespace| namespace != CAS_NS) {
+                continue;
+            }
+            let Some(value) = simple_text(node) else { continue };
+            match tag.name() {
+                "userName" => user_name = value,
+                "nickName" => nick_name = value,
+                "cn" => cn = value,
+                "email" => email = value,
+                "memberOf" => affiliation = value,
                 _ => {}
             }
         }
     }
-    let display = [user_name, nick_name, cn, uid]
+    let display = [user_name.as_ref(), nick_name.as_ref(), cn.as_ref(), uid]
         .into_iter()
-        .find(|s| !s.is_empty())
+        .find(|value| !value.is_empty())
         .unwrap_or(uid);
     if uid.len() * 2 + display.len() + email.len() + affiliation.len() > config.max_profile_bytes {
         return Err(Failure::invalid_xml());
@@ -128,29 +186,39 @@ pub(crate) fn parse_validation(data: &[u8], config: &Config) -> Result<Profile, 
         id: uid.to_owned(),
         username: uid.to_owned(),
         display_name: display.to_owned(),
-        email: email.to_owned(),
-        affiliation: affiliation.to_owned(),
+        email: email.into_owned(),
+        affiliation: affiliation.into_owned(),
         email_verified: false,
     })
 }
 
-async fn capture_once(dir: &Path, data: &[u8]) -> Result<(), Failure> {
+#[cfg(unix)]
+fn capture_once(dir: &Path, data: &[u8]) -> io::Result<()> {
+    use std::{fs, io::Write, os::unix::fs::OpenOptionsExt};
+
     let target = dir.join("last-cas-response.xml");
-    let mut options = tokio::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    #[cfg(not(unix))]
-    return Err(Failure::unavailable());
-    #[cfg(unix)]
-    match options.open(target).await {
-        Ok(mut file) => {
-            file.write_all(data).await.map_err(|_| Failure::unavailable())?;
-            file.flush().await.map_err(|_| Failure::unavailable())
-        }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(_) => Err(Failure::unavailable()),
+    match fs::symlink_metadata(&target) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {},
+        Err(error) => return Err(error),
     }
+    let mut nonce = [0u8; 16];
+    getrandom::getrandom(&mut nonce).map_err(|_| io::Error::other("randomness unavailable"))?;
+    let temp = dir.join(format!(".cas-response-{}.tmp", hex::encode(nonce)));
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+    let written = file.write_all(data).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| match fs::hard_link(&temp, &target) {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    });
+    let cleanup = fs::remove_file(&temp);
+    result.and(cleanup)
+}
+
+#[cfg(not(unix))]
+fn capture_once(_dir: &Path, _data: &[u8]) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "diagnostic capture requires Unix"))
 }
 
 #[cfg(test)]
@@ -183,6 +251,44 @@ mod tests {
             assert_eq!(parse_validation(xml, &config()).unwrap_err().code, "invalid_cas_response");
         }
         assert!(parse_validation(&vec![b'x'; config().max_xml_bytes + 1], &config()).is_err());
+    }
+
+    #[test]
+    fn rejects_ambiguous_identity_and_outcome() {
+        for xml in [
+            br#"<serviceResponse xmlns="http://www.yale.edu/tp/cas"><authenticationSuccess><user>123</user><user>456</user></authenticationSuccess></serviceResponse>"#.as_slice(),
+            br#"<serviceResponse xmlns="http://www.yale.edu/tp/cas"><authenticationSuccess><user>12<nested/>3</user></authenticationSuccess></serviceResponse>"#,
+            br#"<serviceResponse xmlns="http://www.yale.edu/tp/cas"><authenticationSuccess><user>123</user></authenticationSuccess><authenticationFailure code="INVALID_TICKET"/></serviceResponse>"#,
+            br#"<serviceResponse xmlns="http://www.yale.edu/tp/cas"><authenticationSuccess><user>123</user><attributes/><attributes/></authenticationSuccess></serviceResponse>"#,
+        ] {
+            assert_eq!(parse_validation(xml, &config()).unwrap_err().code, "invalid_cas_response");
+        }
+    }
+
+    #[test]
+    fn joins_text_and_ignores_foreign_attributes() {
+        let xml = br#"<cas:serviceResponse xmlns:cas="http://www.yale.edu/tp/cas" xmlns:other="urn:other"><cas:authenticationSuccess><cas:user>12<!-- comment -->3</cas:user><cas:attributes><cas:userName>A<![CDATA[B]]>C</cas:userName><other:userName>Wrong</other:userName><email>user@example.invalid</email></cas:attributes></cas:authenticationSuccess></cas:serviceResponse>"#;
+        let profile = parse_validation(xml, &config()).unwrap();
+        assert_eq!(profile.id, "123");
+        assert_eq!(profile.display_name, "ABC");
+        assert_eq!(profile.email, "user@example.invalid");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capture_is_private_and_never_overwritten() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let mut nonce = [0u8; 16];
+        getrandom::getrandom(&mut nonce).unwrap();
+        let dir = std::env::temp_dir().join(format!("cas-bridge-test-{}", hex::encode(nonce)));
+        fs::create_dir(&dir).unwrap();
+        capture_once(&dir, b"first").unwrap();
+        capture_once(&dir, b"second").unwrap();
+        let target = dir.join("last-cas-response.xml");
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

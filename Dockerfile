@@ -6,7 +6,8 @@ COPY src ./src
 COPY config.example.json ./
 ENV RUSTFLAGS="-C target-feature=+crt-static"
 RUN target=$(rustc -vV | sed -n 's/^host: //p') \
-    && cargo build --release --target "$target" \
+    && if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi \
+    && cargo build --locked --release --target "$target" \
     && binary="target/$target/release/nwafu-cas-bridge" \
     && ! readelf -l "$binary" | grep -q INTERP \
     && ! readelf -d "$binary" | grep -q NEEDED \

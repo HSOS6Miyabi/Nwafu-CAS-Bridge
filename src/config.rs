@@ -1,5 +1,6 @@
 use crate::resources::{self, Resources};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use serde_json::{Map, Value};
 use std::{env, error::Error, io::ErrorKind, net::SocketAddr, ops::Deref, path::PathBuf};
 use url::Url;
@@ -45,10 +46,28 @@ pub(crate) struct Settings {
     pub max_xml_nodes: u32,
     pub max_profile_bytes: usize,
     #[serde(default)]
+    pub require_pkce: bool,
+    #[serde(default)]
+    pub bind_service_to_flow: bool,
+    pub connection_limit: usize,
+    #[serde(default = "default_header_timeout")]
+    pub header_timeout_seconds: u64,
+    #[serde(default = "default_header_bytes")]
+    pub max_header_bytes: usize,
+    #[serde(default = "default_shutdown_timeout")]
+    pub shutdown_timeout_seconds: u64,
+    #[serde(default = "default_max_parameters")]
+    pub max_parameters: usize,
+    #[serde(default)]
     pub capture_cas_user: Option<String>,
     #[serde(default)]
     pub capture_directory: Option<PathBuf>,
 }
+
+fn default_header_timeout() -> u64 { 15 }
+fn default_header_bytes() -> usize { 65_536 }
+fn default_shutdown_timeout() -> u64 { 15 }
+fn default_max_parameters() -> usize { 64 }
 
 pub(crate) struct Config {
     settings: Settings,
@@ -87,7 +106,8 @@ const NUMBER_FIELDS: &[&str] = &[
     "validation_limit", "connect_timeout_seconds", "upstream_timeout_seconds",
     "body_timeout_seconds", "pool_max_idle_per_host",
     "max_form_bytes", "max_state_bytes", "max_ticket_bytes", "max_xml_bytes",
-    "max_xml_nodes", "max_profile_bytes",
+    "max_xml_nodes", "max_profile_bytes", "connection_limit", "header_timeout_seconds",
+    "max_header_bytes", "shutdown_timeout_seconds", "max_parameters",
 ];
 
 fn environment_value(key: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -116,6 +136,12 @@ fn apply_environment(values: &mut Map<String, Value>) -> Result<(), Box<dyn Erro
             }
         }
     }
+    for key in ["require_pkce", "bind_service_to_flow"] {
+        if let Some(value) = environment_value(key)? {
+            let flag: bool = value.parse().map_err(|_| format!("CAS_BRIDGE_{} must be true or false", key.to_ascii_uppercase()))?;
+            values.insert(key.to_owned(), Value::Bool(flag));
+        }
+    }
     if let Some(value) = environment_value("callbacks")? {
         let callbacks: Vec<String> = serde_json::from_str(&value)
             .map_err(|_| "CAS_BRIDGE_CALLBACKS must be a JSON array of strings")?;
@@ -126,14 +152,25 @@ fn apply_environment(values: &mut Map<String, Value>) -> Result<(), Box<dyn Erro
 
 fn valid_url(field: &str, value: &str, reserved: &[&str]) -> Result<(), Box<dyn Error>> {
     let url = Url::parse(value).map_err(|_| format!("{field} must be an absolute HTTPS URL"))?;
+    let valid_bytes = value.bytes().all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'"' && b != b'<' && b != b'>');
+    let valid_percent = value.as_bytes().iter().enumerate().all(|(i, b)| {
+        *b != b'%' || value.as_bytes().get(i + 1..i + 3)
+            .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
+    });
     if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty()
         || url.password().is_some() || url.fragment().is_some()
-        || value.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !value.starts_with("https://") || !valid_bytes || !valid_percent
+        || http_authority_has_userinfo(value)
         || url.query_pairs().any(|(k, _)| reserved.contains(&k.as_ref()))
     {
         return Err(format!("{field} must be an absolute HTTPS URL without credentials, fragments or reserved query parameters").into());
     }
     Ok(())
+}
+
+fn http_authority_has_userinfo(value: &str) -> bool {
+    value.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next())
+        .is_some_and(|authority| authority.contains('@') || authority.is_empty())
 }
 
 fn bounded(name: &str, value: u64, max: u64) -> Result<(), Box<dyn Error>> {
@@ -173,7 +210,7 @@ impl Config {
         let mut values = value.as_object().ok_or("configuration must be a JSON object")?.clone();
         resources::resolve(&mut values, detected);
         let mut settings: Settings = serde_json::from_value(Value::Object(values))?;
-        valid_url("service_url", &settings.service_url, &[])?;
+        valid_url("service_url", &settings.service_url, &["ticket", "bridge_flow"])?;
         valid_url("login_url", &settings.login_url, &["service"])?;
         valid_url("validate_url", &settings.validate_url, &["service", "ticket"])?;
         if settings.callbacks.is_empty() || settings.callbacks.len() > 256 {
@@ -181,7 +218,7 @@ impl Config {
         }
         let mut seen = std::collections::HashSet::new();
         for callback in &settings.callbacks {
-            valid_url("callbacks", callback, &["code", "state"])?;
+            valid_url("callbacks", callback, &["code", "state", "error", "error_description"])?;
             if !seen.insert(callback.as_str()) {
                 return Err("callbacks must not contain duplicate URLs".into());
             }
@@ -199,6 +236,15 @@ impl Config {
         {
             return Err("cookie_path must be an absolute cookie path without control characters or semicolons".into());
         }
+        let service = Url::parse(&settings.service_url)?;
+        let path = service.path();
+        let cookie = settings.cookie_path.as_str();
+        if !(path == cookie || path.strip_prefix(cookie).is_some_and(|rest| cookie.ends_with('/') || rest.starts_with('/'))) {
+            return Err("cookie_path must cover the CAS service callback path".into());
+        }
+        if settings.flow_cookie.starts_with("__Host-") && cookie != "/" {
+            return Err("__Host- cookie names require cookie_path=/".into());
+        }
         for (name, value) in [
             ("flow_ttl_seconds", settings.flow_ttl_seconds),
             ("code_ttl_seconds", settings.code_ttl_seconds),
@@ -212,6 +258,8 @@ impl Config {
             ("body_timeout_seconds", settings.body_timeout_seconds),
             ("blocking_thread_keep_alive_seconds", settings.blocking_thread_keep_alive_seconds),
             ("pool_idle_timeout_seconds", settings.pool_idle_timeout_seconds),
+            ("header_timeout_seconds", settings.header_timeout_seconds),
+            ("shutdown_timeout_seconds", settings.shutdown_timeout_seconds),
         ] {
             bounded(name, value, 3600)?;
         }
@@ -224,6 +272,9 @@ impl Config {
             ("token_store_max_bytes", settings.token_store_max_bytes, 1_073_741_824),
             ("store_shards", settings.store_shards, 256),
             ("request_limit", settings.request_limit, 65_536),
+            ("connection_limit", settings.connection_limit, 65_536),
+            ("max_header_bytes", settings.max_header_bytes, 1_048_576),
+            ("max_parameters", settings.max_parameters, 4096),
             ("worker_threads", settings.worker_threads, 256),
             ("blocking_threads", settings.blocking_threads, 256),
             ("xml_blocking_threshold_bytes", settings.xml_blocking_threshold_bytes, settings.max_xml_bytes),
@@ -237,14 +288,21 @@ impl Config {
         ] {
             bounded(name, value as u64, max as u64)?;
         }
+        if settings.max_header_bytes < 8192 {
+            return Err("max_header_bytes must be at least 8192".into());
+        }
+        if settings.max_parameters < 6 {
+            return Err("max_parameters must be at least 6".into());
+        }
         if !settings.store_shards.is_power_of_two() {
             return Err("store_shards must be a power of two".into());
         }
         if settings.validation_limit > settings.request_limit {
             return Err("validation_limit must not exceed request_limit".into());
         }
-        if settings.max_state_bytes > settings.flow_store_max_bytes
-            || settings.max_profile_bytes > settings.code_store_max_bytes
+        let flow_overhead = 32 + if settings.bind_service_to_flow { 43 } else { 0 };
+        if settings.max_state_bytes.saturating_add(flow_overhead) > settings.flow_store_max_bytes
+            || settings.max_profile_bytes.saturating_add(32) > settings.code_store_max_bytes
             || settings.max_profile_bytes > settings.token_store_max_bytes
         {
             return Err("store byte budgets must accommodate one maximum-size record".into());
@@ -263,6 +321,9 @@ impl Config {
             let mut bytes = [0u8; 32];
             hex::decode_to_slice(digest, &mut bytes)
                 .map_err(|_| "expected_client_secret_sha256 must contain 64 hexadecimal characters")?;
+            if bytes.as_slice() == Sha256::digest(b"").as_slice() {
+                return Err("the OAuth client secret must not be empty".into());
+            }
             Some(bytes)
         };
         settings.capture_cas_user = settings.capture_cas_user.filter(|s| !s.is_empty());
@@ -309,6 +370,14 @@ mod tests {
     fn rejects_invalid_settings() {
         for (key, value) in [
             ("service_url", Value::from("http://example.org")),
+            ("service_url", Value::from("https://example.invalid/cas/callback?ticket=bad")),
+            ("service_url", Value::from("https://example.invalid/cas/callback?bridge_flow=bad")),
+            ("service_url", Value::from("https://example.invalid/cas/callback?x=%GG")),
+            ("login_url", Value::from("https://@example.invalid/login")),
+            ("cookie_path", Value::from("/unrelated")),
+            ("max_header_bytes", Value::from(4096)),
+            ("connection_limit", Value::from(0)),
+            ("expected_client_secret_sha256", Value::from(hex::encode(Sha256::digest(b"")))),
             ("callbacks", serde_json::json!(["https://example.org/?code=bad"])),
             ("flow_cookie", Value::from("bad;cookie")),
             ("cookie_path", Value::from("/bad;path")),
