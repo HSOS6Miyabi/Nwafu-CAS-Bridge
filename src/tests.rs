@@ -228,6 +228,8 @@ fn form_and_basic_auth() {
     assert!(authenticate(&config(), &form, &headers).is_err());
     let empty = parse_params(b"", 1024, 64).unwrap();
     assert!(authenticate(&config(), &empty, &headers).is_ok());
+    headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Basic   {}", STANDARD.encode("example-client:a%2Bb%3Asecret"))).unwrap());
+    assert!(authenticate(&config(), &empty, &headers).is_ok());
     headers.insert(header::AUTHORIZATION, HeaderValue::from_str(&format!("Basic {}", STANDARD.encode("example-client:%FF"))).unwrap());
     assert!(authenticate(&config(), &empty, &headers).is_err());
 }
@@ -314,11 +316,81 @@ async fn cas_service_binding_prevents_cross_flow_ticket_use() {
     assert!(!cookie_a.ends_with(&nonce_a));
     let ticket_a = format!("ST-{nonce_a}");
     let response = send(&app, bound_callback(&cookie_b, &ticket_a, &nonce_a)).await;
-    assert_eq!(body(response).await["error"], "invalid_cas_flow");
+    assert_eq!(body(response).await["error"], "missing_cas_browser_session");
     let response = send(&app, bound_callback(&cookie_b, &ticket_a, &nonce_b)).await;
     assert_eq!(body(response).await["error"], "cas_INVALID_TICKET");
     let response = send(&app, bound_callback(&cookie_a, &ticket_a, &nonce_a)).await;
     assert_eq!(response.status(), StatusCode::FOUND);
+    server.abort();
+}
+
+#[tokio::test]
+async fn bound_parallel_logins_keep_separate_cookies_and_callbacks() {
+    let mut values = config_values();
+    values["bind_service_to_flow"] = json!(true);
+    let (app, _, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let callbacks = config().callbacks.clone();
+    let (cookie_a, nonce_a) = bound_authorize(&app, &callbacks[0]).await;
+    let (cookie_b, nonce_b) = bound_authorize(&app, &callbacks[1]).await;
+    let name_a = cookie_a.split_once('=').unwrap().0;
+    let name_b = cookie_b.split_once('=').unwrap().0;
+    assert_ne!(name_a, name_b);
+    assert_eq!(name_a, format!("test_cas_flow-{nonce_a}"));
+    assert_eq!(name_b, format!("test_cas_flow-{nonce_b}"));
+    let browser_cookies = format!("{cookie_a}; {cookie_b}");
+    for (nonce, name, callback) in [
+        (&nonce_b, name_b, &callbacks[1]), (&nonce_a, name_a, &callbacks[0]),
+    ] {
+        let response = send(&app, bound_callback(&browser_cookies, &format!("ST-{nonce}"), nonce)).await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let clear = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(clear.starts_with(&format!("{name}=")));
+        assert!(clear.ends_with("Max-Age=0"));
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with(callback));
+        let code = code_from_response(response);
+        assert_eq!(send(&app, token_request(&code, callback, true)).await.status(), StatusCode::OK);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn fixed_address_replaces_superseded_session() {
+    let (app, server) = make_app().await;
+    let previous = authorize(&app).await;
+    let request = Request::builder().uri(auth_uri(&config().callbacks[0]))
+        .header(header::COOKIE, &previous).body(Body::empty()).unwrap();
+    let response = send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    let replacement = response.headers()[header::SET_COOKIE].to_str().unwrap()
+        .split(';').next().unwrap().to_owned();
+    assert_ne!(replacement, previous);
+    let response = send(&app, callback_request(&previous, "ST-test")).await;
+    assert_eq!(body(response).await["error"], "invalid_or_expired_flows");
+    assert_eq!(send(&app, callback_request(&replacement, "ST-test")).await.status(), StatusCode::FOUND);
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejects_unsupported_authorization_modes_and_ambiguous_content_type() {
+    let (app, server) = make_app().await;
+    let base = auth_uri(&config().callbacks[0]);
+    for extra in ["response_mode=form_post", "response_mode=fragment", "request=example", "request_uri=https%3A%2F%2Fexample.invalid"] {
+        let response = send(&app, get_request(&format!("{base}&{extra}"))).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(send(&app, get_request(&format!("{base}&response_mode=query"))).await.status(), StatusCode::FOUND);
+    let request = Request::builder().method(Method::POST).uri("/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("grant_type=authorization_code")).unwrap();
+    let response = send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CONNECTION], "close");
+    let request = Request::builder().uri("/health").body(Body::from("unexpected")).unwrap();
+    let response = send(&app, request).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CONNECTION], "close");
     server.abort();
 }
 
@@ -377,6 +449,7 @@ async fn real_http_server_bounds_connections_and_header_reads() {
     let limits = server::Limits {
         connections: 1,
         header_timeout: Duration::from_millis(700),
+        write_timeout: Duration::from_secs(1),
         header_bytes: 8192,
         shutdown_timeout: Duration::from_secs(2),
     };
@@ -404,6 +477,19 @@ async fn real_http_server_bounds_connections_and_header_reads() {
     let mut response = Vec::new();
     let _ = tokio::time::timeout(Duration::from_secs(4), oversized.read_to_end(&mut response)).await.unwrap();
     assert!(response.starts_with(b"HTTP/1.1 431"));
+
+    for request in [
+        b"GET /health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1024\r\n\r\n".as_slice(),
+        b"POST /token HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 1024\r\n\r\n".as_slice(),
+    ] {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        socket.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), socket.read_to_end(&mut response)).await.unwrap().unwrap();
+        let head = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 400") || head.starts_with("http/1.1 415"));
+        assert!(head.contains("connection: close\r\n"));
+    }
 
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(4), task).await.unwrap().unwrap().unwrap();

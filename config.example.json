@@ -46,5 +46,6 @@
   "header_timeout_seconds": 15,
   "max_header_bytes": 65536,
   "shutdown_timeout_seconds": 15,
-  "max_parameters": 64
+  "max_parameters": 64,
+  "write_timeout_seconds": 15
 }

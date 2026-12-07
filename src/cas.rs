@@ -6,6 +6,47 @@ use tokio::sync::OwnedSemaphorePermit;
 
 const CAS_NS: &str = "http://www.yale.edu/tp/cas";
 
+struct BoundedBuffer {
+    data: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedBuffer {
+    fn new(limit: usize, hint: usize) -> Result<Self, Failure> {
+        let mut data = Vec::new();
+        data.try_reserve_exact(hint.min(limit)).map_err(|_| Failure::unavailable())?;
+        Ok(Self { data, limit })
+    }
+
+    fn append(&mut self, chunk: &[u8]) -> Result<(), Failure> {
+        let required = self.data.len().checked_add(chunk.len())
+            .filter(|length| *length <= self.limit).ok_or_else(Failure::invalid_xml)?;
+        if required > self.data.capacity() {
+            let target = required.max(self.data.capacity().saturating_mul(2)).max(256).min(self.limit);
+            self.data.try_reserve_exact(target - self.data.len()).map_err(|_| Failure::unavailable())?;
+        }
+        self.data.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    fn into_vec(self) -> Vec<u8> { self.data }
+}
+
+impl io::Write for BoundedBuffer {
+    fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
+        self.append(chunk).map_err(|_| io::Error::other("CAS profile exceeds output budget"))?;
+        Ok(chunk.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
+fn serialize_profile(profile: &Profile, limit: usize) -> Result<Bytes, Failure> {
+    let mut output = BoundedBuffer::new(limit, 256)?;
+    serde_json::to_writer(&mut output, profile).map_err(|_| Failure::invalid_xml())?;
+    Ok(Bytes::from(output.into_vec().into_boxed_slice()))
+}
+
 pub(crate) fn check_ticket(config: &Config, ticket: &str) -> Result<(), Failure> {
     if !ticket.starts_with("ST-") || ticket.len() <= 3 || ticket.len() > config.max_ticket_bytes
         || !ticket.bytes().all(|byte| byte.is_ascii_graphic())
@@ -40,13 +81,11 @@ pub(crate) async fn validate_ticket(
     if hint > state.config.max_xml_bytes as u64 {
         return Err(Failure::invalid_xml());
     }
-    let mut data = Vec::with_capacity(hint as usize);
+    let mut buffer = BoundedBuffer::new(state.config.max_xml_bytes, (hint as usize).min(16 * 1024))?;
     while let Some(chunk) = response.chunk().await.map_err(|_| Failure::unavailable())? {
-        if chunk.len() > state.config.max_xml_bytes - data.len() {
-            return Err(Failure::invalid_xml());
-        }
-        data.extend_from_slice(&chunk);
+        buffer.append(&chunk)?;
     }
+    let data = buffer.into_vec();
     let (data, profile, permit) = if data.len() >= state.config.xml_blocking_threshold_bytes {
         let worker = Arc::clone(state);
         tokio::task::spawn_blocking(move || {
@@ -57,10 +96,7 @@ pub(crate) async fn validate_ticket(
         let profile = parse_validation(&data, &state.config)?;
         (data, profile, permit)
     };
-    let serialized = serde_json::to_vec(&profile).map_err(|_| Failure::unavailable())?;
-    if serialized.len() > state.config.max_profile_bytes {
-        return Err(Failure::invalid_xml());
-    }
+    let serialized = serialize_profile(&profile, state.config.max_profile_bytes)?;
     if state.config.capture_cas_user.as_deref() == Some(profile.id.as_str()) {
         if let Some(dir) = &state.config.capture_directory {
             let dir = dir.clone();
@@ -73,7 +109,7 @@ pub(crate) async fn validate_ticket(
             }
         }
     }
-    Ok(Bytes::from(serialized))
+    Ok(serialized)
 }
 
 fn simple_text<'a, 'input: 'a>(node: Node<'a, 'input>) -> Option<Cow<'a, str>> {
@@ -110,7 +146,7 @@ pub(crate) fn parse_validation(data: &[u8], config: &Config) -> Result<Profile, 
     }
     let doc = Document::parse_with_options(
         xml,
-        ParsingOptions { allow_dtd: false, nodes_limit: config.max_xml_nodes, ..Default::default() },
+        ParsingOptions { allow_dtd: false, nodes_limit: config.max_xml_nodes },
     )
     .map_err(|_| Failure::invalid_xml())?;
     let root = doc.root_element();
@@ -251,6 +287,22 @@ mod tests {
             assert_eq!(parse_validation(xml, &config()).unwrap_err().code, "invalid_cas_response");
         }
         assert!(parse_validation(&vec![b'x'; config().max_xml_bytes + 1], &config()).is_err());
+    }
+
+    #[test]
+    fn output_budget_includes_json_escape_expansion() {
+        let profile = Profile {
+            id: "1".into(), username: "1".into(), display_name: "\\\"".repeat(256),
+            email: String::new(), affiliation: String::new(), email_verified: false,
+        };
+        let expected = serde_json::to_vec(&profile).unwrap();
+        assert_eq!(serialize_profile(&profile, expected.len()).unwrap().as_ref(), expected.as_slice());
+        assert_eq!(serialize_profile(&profile, expected.len() - 1).unwrap_err().code, "invalid_cas_response");
+        let mut buffer = BoundedBuffer::new(257, 1).unwrap();
+        buffer.append(&[b'a'; 256]).unwrap();
+        buffer.append(b"b").unwrap();
+        assert!(buffer.data.capacity() <= 257);
+        assert!(buffer.append(b"c").is_err());
     }
 
     #[test]

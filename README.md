@@ -157,7 +157,7 @@ location = /cas/bridge/health {
 
 上述路径配置对应的 CAS 服务地址为 `https://bridge.example.invalid/cas/bridge/callback`，OAuth 授权地址为 `https://bridge.example.invalid/cas/bridge/authorize`。浏览器访问这两个端点时应使用相同的 HTTPS 域名，且 Cookie 路径应覆盖两者。浏览器会话 Cookie 使用 `Secure`、`HttpOnly` 和 `SameSite=Lax` 属性。CAS 回调地址必须由 CAS 服务管理方允许使用，并通过浏览器 GET 请求传递 Ticket。
 
-如 CAS 服务允许在已注册的回调地址上附加查询参数，建议将 `CAS_BRIDGE_BIND_SERVICE_TO_FLOW` 设为 `true`。每次登录时，转接服务生成独立的随机 `bridge_flow` 参数，将其加入 CAS 的 `service` 地址，并在回调及 Ticket 验证时检查同一会话。启用前须确认 CAS 服务登记规则允许该参数，且 CAS 会按完整的 `service` 地址验证 Ticket。仅接受固定回调地址的 CAS 服务可保持此参数为 `false`。固定地址模式仍依赖浏览器会话 Cookie，无法将 CAS Ticket 与特定登录会话进行独立的服务地址绑定。两种模式下，同一浏览器均应避免同时发起多次登录。
+如 CAS 服务允许在已注册的回调地址上附加查询参数，建议将 `CAS_BRIDGE_BIND_SERVICE_TO_FLOW` 设为 `true`。每次登录时，转接服务生成独立的随机 `bridge_flow` 参数，将其加入 CAS 的 `service` 地址，并在回调及 Ticket 验证时检查同一会话。启用前须确认 CAS 服务登记规则允许该参数，且 CAS 会按完整的 `service` 地址验证 Ticket。仅接受固定回调地址的 CAS 服务可保持此参数为 `false`。固定地址模式仍依赖浏览器会话 Cookie，无法将 CAS Ticket 与特定登录会话进行独立的服务地址绑定。启用会话地址绑定后，每次登录使用独立的 Cookie 名称和随机值，可在同一浏览器中并行完成多个登录流程。完成某次登录时仅删除该流程的 Cookie。固定地址模式使用单个会话 Cookie，新的登录请求会使此前的浏览器会话失效。
 
 重新加载反向代理后，检查公网健康端点：
 
@@ -273,7 +273,7 @@ OAuth 客户端应生成不可预测的 `state`，将其与本次浏览器登录
 https://bridge.example.invalid/cas/bridge/authorize?response_type=code&client_id=example-client&redirect_uri=https%3A%2F%2Fidp.example.invalid%2Fcallback&state=RANDOM_STATE&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256
 ```
 
-示例中的 `RANDOM_STATE` 仅为占位符。示例 challenge 来自 [RFC 7636 附录 B](https://www.rfc-editor.org/rfc/rfc7636#appendix-B) 的公开测试数据。实际客户端应为每次登录独立生成随机 state 及符合规范的 code_verifier，以 `BASE64URL(SHA256(code_verifier))`（不带填充字符）生成 code_challenge，并安全保存 verifier。客户端 ID、回调地址及响应类型必须符合配置。转接服务设置浏览器会话 Cookie 后返回 HTTP 302，将浏览器送往 CAS 登录地址。
+示例中的 `RANDOM_STATE` 仅为占位符。示例 challenge 来自 [RFC 7636 附录 B](https://www.rfc-editor.org/rfc/rfc7636#appendix-B) 的公开测试数据。实际客户端应为每次登录独立生成随机 state 及符合规范的 code_verifier，以 `BASE64URL(SHA256(code_verifier))`（不带填充字符）生成 code_challenge，并安全保存 verifier。客户端 ID、回调地址及响应类型必须符合配置。支持默认的查询字符串响应形式；显式指定 `response_mode` 时只能使用 `query`。转接服务设置浏览器会话 Cookie 后返回 HTTP 302，将浏览器送往 CAS 登录地址。
 
 ### 2. CAS 验证及授权码返回
 
@@ -379,7 +379,7 @@ CAS 用户属性映射规则：
 
 ### 1. 自动探测资源
 
-服务启动时读取进程可用 CPU、CPU affinity、Linux cgroup v1/v2 的 CPU 配额和内存限制（包括可访问的上级 cgroup）。未发现容器限制时，按照宿主机资源计算默认参数。资源探测仅在启动时执行；变更容器限制后应重启服务。
+服务启动时读取进程可用 CPU、CPU affinity、Linux cgroup v1/v2 的 CPU 配额、内存限制和剩余进程及线程数量配额（包括可访问的上级 cgroup）。未发现容器限制时，按照宿主机资源计算默认参数。资源探测仅在启动时执行；变更容器限制后应重启服务。存在进程数量配额时，自动参数为 DNS 等阻塞操作和健康检查预留必要的线程及进程数量。手动指定的线程数量超过启动时可用配额时，程序会拒绝启动。
 
 以下参数均可设置为 `auto`，也可显式填写整数。JSON 配置中省略自动参数同样会启用自动计算。对应环境变量统一使用 `CAS_BRIDGE_` 前缀及大写字段名，例如 `CAS_BRIDGE_WORKER_THREADS`。
 
@@ -421,6 +421,7 @@ services:
 | `upstream_timeout_seconds` | 10 | 上游请求超时（秒） |
 | `body_timeout_seconds` | 10 | 请求体读取超时（秒） |
 | `header_timeout_seconds` | 15 | HTTP 请求头读取超时（秒） |
+| `write_timeout_seconds` | 15 | HTTP 响应连续无法写入时的超时（秒） |
 | `max_header_bytes` | 65536 | HTTP/1.1 连接缓冲区大小上限（字节，最少 8192） |
 | `shutdown_timeout_seconds` | 15 | 关闭监听后等待现有连接结束的最长时间（秒） |
 | `pool_idle_timeout_seconds` | 30 | 空闲连接保留时间（秒） |
@@ -438,10 +439,10 @@ services:
 
 ### 3. 安全与性能
 
-- Tokio 和 Axum 提供异步 HTTP 服务；reqwest 共享连接池并通过 rustls 验证上游 HTTPS 证书，禁用上游重定向和代理。
+- Tokio 和 Axum 提供异步 HTTP 服务；reqwest 共享连接池并通过 rustls 验证上游 HTTPS 证书，禁用上游重定向、代理及自动重试，避免重复提交一次性 CAS Ticket。
 - 三种状态分别采用分片存储，使用密码学安全随机数生成 256 位凭据，限制记录数量和数据大小；令牌兑换成功时原子消费授权码，校验失败或令牌存储容量不足时保留尚未过期的授权码。
 - 清理任务在下一条记录到期或存储状态变化时唤醒，存储为空时休眠。集中到期的数据按批次清理，大型空哈希表释放预留容量。
-- 限制 TCP 连接、并发请求、HTTP 请求头、表单参数及 XML 解析规模。连接读取请求头超时后关闭，服务关闭时等待现有连接结束，超时后终止剩余连接。较大的 XML 响应交由阻塞线程池处理。拒绝 DTD、实体声明、歧义认证结果及歧义用户标识。用户信息仅序列化一次，之后复用不可变字节数据。
+- 限制 TCP 连接、并发请求、HTTP 请求头、表单参数及 XML 解析规模。连接读取请求头超时或响应持续无法写入时关闭。拒绝携带请求体的非令牌接口请求，并关闭未成功处理请求体的连接。服务关闭时等待现有连接结束，超时后终止剩余连接。较大的 XML 响应交由阻塞线程池处理。拒绝 DTD、实体声明、歧义认证结果及歧义用户标识。用户信息采用带大小限制的缓冲区序列化一次，包括 JSON 转义后的实际字节数，之后复用不可变字节数据。
 - 会话、授权码和访问令牌均保存在进程内存中，容器重启后失效。使用单个实例部署；反向代理应根据实际负载限制请求速率及连接数。
 - 如需诊断 CAS 属性，可设置 `capture_cas_user` 为指定用户标识，并配置私有的 `capture_directory`。Unix 系统上首次匹配的成功响应会保存为权限 0600 的 `last-cas-response.xml`，采用原子文件发布方式，已有文件不被覆盖。诊断文件写入失败时记录不含个人信息的错误提示，正常认证流程仍可继续。Compose 使用私有诊断数据卷。XML 可能包含个人信息，生产环境默认关闭此功能，并妥善保管诊断文件。
 
@@ -450,8 +451,8 @@ services:
 安装稳定版 Rust 工具链后：
 
 ```sh
-cargo test --all-targets
-cargo build --release
+cargo test --locked --all-targets
+cargo build --locked --release
 cp config.example.json config.json
 chmod 600 config.json
 ```
@@ -467,12 +468,12 @@ CAS_BRIDGE_CONFIG="$PWD/config.json" ./target/release/nwafu-cas-bridge
 ## 七、测试与发布
 
 ```sh
-cargo test --all-targets
-cargo test --release -- --ignored --nocapture
+cargo test --locked --all-targets
+cargo test --locked --release -- --ignored --nocapture
 # 启动 Compose 服务后，在部署主机执行：
 python3 scripts/measure.py
 ```
 
 进程内基准测试测量并发用户信息请求的吞吐量和响应延迟；容器测试测量未压缩镜像大小、HTTP 健康接口吞吐量、延迟、闲置 CPU 使用率、RSS 和线程数量。实测性能受宿主机、资源配额及请求负载影响。
 
-GitHub Actions 自动运行功能测试和性能测试，并在实际 CPU 及内存限制下验证容器资源探测功能。验证成功后，将 Linux amd64 镜像发布到 Docker Hub 的 `kenvix/cas-bridge`，包括版本标签和 `latest` 标签；GitHub Releases 提供 Linux x86-64 可执行文件、配置示例和 SHA-256 校验文件。
+仓库提交 `Cargo.lock`，原生构建及容器构建均使用已锁定的 Rust 依赖版本。GitHub Actions 自动运行功能测试、静态代码分析和性能测试，并在实际 CPU、内存及进程数量限制下验证容器资源探测功能。验证成功后，将 Linux amd64 镜像发布到 Docker Hub 的 `kenvix/cas-bridge`，包括版本标签和 `latest` 标签；GitHub Releases 提供 Linux x86-64 可执行文件、配置示例和 SHA-256 校验文件。

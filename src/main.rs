@@ -15,6 +15,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine as _};
 use config::Config;
+use hyper::body::Body as _;
 use serde::Serialize;
 #[cfg(test)]
 use serde_json::json;
@@ -136,6 +137,7 @@ pub(crate) struct AppState {
     static_validate_url: Url,
     login_location: HeaderValue,
     cookie_suffix: String,
+    clear_cookie_suffix: String,
     clear_cookie: HeaderValue,
     health_body: Bytes,
     flows: Store<Flow>,
@@ -148,6 +150,7 @@ impl AppState {
         let http = reqwest::Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .connect_timeout(Duration::from_secs(config.connect_timeout_seconds))
             .timeout(Duration::from_secs(config.upstream_timeout_seconds))
             .pool_idle_timeout(Duration::from_secs(config.pool_idle_timeout_seconds))
@@ -158,7 +161,8 @@ impl AppState {
         static_validate_url.query_pairs_mut().append_pair("service", &config.service_url);
         let login_location = HeaderValue::from_str(&with_query(&config.login_url, &[("service", &config.service_url)]))?;
         let cookie_suffix = format!("; Path={}; HttpOnly; Secure; SameSite=Lax; Max-Age={}", config.cookie_path, config.flow_ttl_seconds);
-        let clear_cookie = HeaderValue::from_str(&format!("{}=; Path={}; HttpOnly; Secure; SameSite=Lax; Max-Age=0", config.flow_cookie, config.cookie_path))?;
+        let clear_cookie_suffix = format!("; Path={}; HttpOnly; Secure; SameSite=Lax; Max-Age=0", config.cookie_path);
+        let clear_cookie = HeaderValue::from_str(&format!("{}={clear_cookie_suffix}", config.flow_cookie))?;
         let health_body = Bytes::from(serde_json::to_vec(&HealthResponse {
             status: "up", mode: "CAS bridge", configured: config.secret_digest.is_some(),
         })?);
@@ -175,6 +179,7 @@ impl AppState {
             static_validate_url,
             login_location,
             cookie_suffix,
+            clear_cookie_suffix,
             clear_cookie,
             health_body,
         })
@@ -184,13 +189,29 @@ impl AppState {
         tokio::join!(self.flows.expire(), self.codes.expire(), self.tokens.expire());
     }
 
-    fn session_cookie(&self, token: &str) -> Result<HeaderValue, Failure> {
-        let mut cookie = String::with_capacity(self.config.flow_cookie.len() + 1 + token.len() + self.cookie_suffix.len());
-        cookie.push_str(&self.config.flow_cookie);
+    fn cookie_name<'a>(&'a self, nonce: Option<&str>) -> Cow<'a, str> {
+        match nonce {
+            Some(nonce) => Cow::Owned(format!("{}-{nonce}", self.config.flow_cookie)),
+            None => Cow::Borrowed(&self.config.flow_cookie),
+        }
+    }
+
+    fn session_cookie(&self, name: &str, token: &str) -> Result<HeaderValue, Failure> {
+        let mut cookie = String::with_capacity(name.len() + 1 + token.len() + self.cookie_suffix.len());
+        cookie.push_str(name);
         cookie.push('=');
         cookie.push_str(token);
         cookie.push_str(&self.cookie_suffix);
         HeaderValue::from_str(&cookie).map_err(|_| Failure::unavailable())
+    }
+
+    fn clear_session_cookie(&self, name: &str, bound: bool) -> Result<HeaderValue, Failure> {
+        if bound {
+            HeaderValue::from_str(&format!("{name}={}", self.clear_cookie_suffix))
+                .map_err(|_| Failure::unavailable())
+        } else {
+            Ok(self.clear_cookie.clone())
+        }
     }
 }
 
@@ -267,6 +288,7 @@ fn authenticate(config: &Config, form: &Params<'_>, headers: &HeaderMap) -> Resu
     let error = Failure::invalid_client();
     if let Some(value) = auth_header(headers, error)? {
         let (scheme, encoded) = value.split_once(' ').ok_or(error)?;
+        let encoded = encoded.trim_start_matches(' ');
         if !scheme.eq_ignore_ascii_case("Basic") {
             return Err(error);
         }
@@ -388,7 +410,25 @@ fn find_flow_cookie<'a>(headers: &'a HeaderMap, name_expected: &str) -> Result<&
     result.ok_or(Failure::bad("missing_cas_browser_session"))
 }
 
-async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Result<Response, Failure> {
+async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let has_body = !request.body().is_end_stream();
+    let token_endpoint = request.method() == Method::POST && request.uri().path() == "/token";
+    if has_body && !token_endpoint {
+        return close_connection(Failure::bad("invalid_request").into_response());
+    }
+    match dispatch_inner(&state, request).await {
+        Ok(response) => response,
+        Err(failure) if has_body => close_connection(failure.into_response()),
+        Err(failure) => failure.into_response(),
+    }
+}
+
+fn close_connection(mut response: Response) -> Response {
+    response.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+async fn dispatch_inner(state: &Arc<AppState>, request: Request) -> Result<Response, Failure> {
     if request.method() == Method::GET && request.uri().path() == "/health" {
         parse_params(request.uri().query().unwrap_or("").as_bytes(), state.config.max_form_bytes, state.config.max_parameters)?;
         return Ok(json_bytes_response(state.health_body.clone()));
@@ -403,6 +443,8 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Resul
             if oauth_state.is_empty() || oauth_state.len() > state.config.max_state_bytes
                 || param(&query, "response_type") != "code"
                 || param(&query, "client_id") != state.config.expected_client_id
+                || query.get("response_mode").is_some_and(|mode| mode.as_ref() != "query")
+                || query.contains_key("request") || query.contains_key("request_uri")
             {
                 return Err(Failure::bad("invalid_authorization_request"));
             }
@@ -426,11 +468,31 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Resul
             };
             let weight = oauth_state.len() + service_nonce.as_ref().map_or(0, String::len)
                 + challenge.as_ref().map_or(0, |value| value.len());
+            let cookie_name = state.cookie_name(service_nonce.as_deref());
             let flow = state.flows.insert(Flow { callback, state: oauth_state.to_owned(), service_nonce, challenge }, weight)?;
-            Ok(redirect(location, state.session_cookie(&flow)?))
+            let cookie = state.session_cookie(&cookie_name, &flow)?;
+            if !state.config.bind_service_to_flow {
+                // Starting a new fixed-address login replaces the previous browser session.
+                if let Ok(previous) = find_flow_cookie(request.headers(), &cookie_name) {
+                    if previous != flow {
+                        let _ = state.flows.take_if(previous, |_| Ok(()));
+                    }
+                }
+            }
+            Ok(redirect(location, cookie))
         }
         (&Method::GET, "/cas-callback") => {
-            let cookie = find_flow_cookie(request.headers(), &state.config.flow_cookie)?;
+            let nonce = query.get("bridge_flow").map(|value| value.as_ref());
+            if state.config.bind_service_to_flow {
+                if nonce.and_then(store::decode_key).is_none() {
+                    return Err(Failure::bad("invalid_cas_flow"));
+                }
+            } else if nonce.is_some() {
+                return Err(Failure::bad("invalid_cas_flow"));
+            }
+            let cookie_name = state.cookie_name(nonce);
+            let cookie = find_flow_cookie(request.headers(), &cookie_name)?;
+            let clear_cookie = state.clear_session_cookie(&cookie_name, nonce.is_some())?;
             let ticket = param(&query, "ticket");
             cas::check_ticket(&state.config, ticket)?;
             // An overloaded upstream must not consume a browser session.
@@ -442,22 +504,23 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Resul
                 Ok(())
             })?;
             let service = service_nonce.as_deref().map(|nonce| with_query(&state.config.service_url, &[("bridge_flow", nonce)]));
-            let profile = cas::validate_ticket(&state, ticket, service.as_deref(), permit).await?;
+            let profile = cas::validate_ticket(state, ticket, service.as_deref(), permit).await?;
             let weight = profile.len() + challenge.as_ref().map_or(0, |value| value.len());
             let code = state.codes.insert(Grant { callback, profile, challenge }, weight)?;
             let location = HeaderValue::from_str(&with_query(&state.config.callbacks[callback], &[("code", &code), ("state", &oauth_state)]))
                 .map_err(|_| Failure::unavailable())?;
-            Ok(redirect(location, state.clear_cookie.clone()))
+            Ok(redirect(location, clear_cookie))
         }
         (&Method::POST, "/token") => {
             // The request URI is no longer needed before moving the request body.
             drop(query);
-            token(&state, request).await
+            token(state, request).await
         }
         (&Method::GET, "/userinfo") => {
             let error = Failure::invalid_token();
             let auth = auth_header(request.headers(), error)?.ok_or(error)?;
             let (scheme, token) = auth.split_once(' ').ok_or(error)?;
+            let token = token.trim_start_matches(' ');
             if !scheme.eq_ignore_ascii_case("Bearer") {
                 return Err(error);
             }
@@ -469,10 +532,14 @@ async fn dispatch(State(state): State<Arc<AppState>>, request: Request) -> Resul
 
 async fn token(state: &AppState, request: Request) -> Result<Response, Failure> {
     let (parts, body) = request.into_parts();
-    let media_type = parts.headers.get(header::CONTENT_TYPE)
+    let mut content_types = parts.headers.get_all(header::CONTENT_TYPE).iter();
+    let media_type = content_types.next()
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(';').next())
         .unwrap_or("");
+    if content_types.next().is_some() {
+        return Err(Failure::bad("invalid_request"));
+    }
     if !media_type.trim().eq_ignore_ascii_case("application/x-www-form-urlencoded") {
         return Err(Failure::new("unsupported_media_type", StatusCode::UNSUPPORTED_MEDIA_TYPE));
     }
@@ -549,8 +616,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("unknown command".into());
     }
     let config = Config::load()?;
-    eprintln!("Resources: detected_cpus={} detected_memory_bytes={} worker_threads={} blocking_threads={} request_limit={} connection_limit={} validation_limit={} store_shards={} flow_store_capacity={} code_store_capacity={} token_store_capacity={} flow_store_max_bytes={} code_store_max_bytes={} token_store_max_bytes={}",
-        config.resources.cpus, config.resources.memory_bytes, config.worker_threads, config.blocking_threads,
+    let pids = config.resources.pids_available.map_or_else(|| "unlimited".to_owned(), |n| n.to_string());
+    eprintln!("Resources: detected_cpus={} detected_memory_bytes={} detected_pids_available={} worker_threads={} blocking_threads={} request_limit={} connection_limit={} validation_limit={} store_shards={} flow_store_capacity={} code_store_capacity={} token_store_capacity={} flow_store_max_bytes={} code_store_max_bytes={} token_store_max_bytes={}",
+        config.resources.cpus, config.resources.memory_bytes, pids, config.worker_threads, config.blocking_threads,
         config.request_limit, config.connection_limit, config.validation_limit, config.store_shards, config.flow_store_capacity,
         config.code_store_capacity, config.token_store_capacity, config.flow_store_max_bytes,
         config.code_store_max_bytes, config.token_store_max_bytes);
@@ -564,7 +632,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     runtime.enable_all()
         .max_blocking_threads(config.blocking_threads)
         .thread_keep_alive(Duration::from_secs(config.blocking_thread_keep_alive_seconds));
-    runtime.build()?.block_on(serve(config))
+    let runtime = runtime.build()?;
+    let result = runtime.block_on(serve(config));
+    runtime.shutdown_background();
+    result
 }
 
 async fn serve(config: Config) -> Result<(), Box<dyn Error>> {

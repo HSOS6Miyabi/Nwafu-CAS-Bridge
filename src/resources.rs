@@ -17,6 +17,7 @@ const AUTO_FIELDS: &[&str] = &[
 pub(crate) struct Resources {
     pub cpus: usize,
     pub memory_bytes: usize,
+    pub pids_available: Option<usize>,
 }
 
 fn read(path: &Path) -> Option<String> {
@@ -48,6 +49,20 @@ fn memory_limit(value: &str) -> Option<usize> {
 fn min_limit(current: &mut usize, candidate: Option<usize>) {
     if let Some(candidate) = candidate {
         *current = (*current).min(candidate);
+    }
+}
+
+fn available_pids(max: &str, current: &str) -> Option<usize> {
+    let limit = max.trim().parse::<usize>().ok()?;
+    let used = current.trim().parse::<usize>().ok()?;
+    Some(limit.saturating_sub(used))
+}
+
+fn discover_pids(resources: &mut Resources, path: &Path) {
+    if let (Some(max), Some(current)) = (read(&path.join("pids.max")), read(&path.join("pids.current"))) {
+        if let Some(available) = available_pids(&max, &current) {
+            resources.pids_available = Some(resources.pids_available.map_or(available, |prior| prior.min(available)));
+        }
     }
 }
 
@@ -110,9 +125,14 @@ fn discover_cgroups(resources: &mut Resources, groups: &str, mounts: &str) {
                 && tail[2].split(',').any(|c| c == "cpu");
             let memory = fstype == "cgroup" && controllers.split(',').any(|c| c == "memory")
                 && tail[2].split(',').any(|c| c == "memory");
-            if !unified && !cpu && !memory { continue; }
+            let pids = fstype == "cgroup" && controllers.split(',').any(|c| c == "pids")
+                && tail[2].split(',').any(|c| c == "pids");
+            if !unified && !cpu && !memory && !pids { continue; }
             let Some(leaf) = group_dir(&mount, &root, group) else { continue };
             ancestors(&leaf, &mount, |path| {
+                if unified || pids {
+                    discover_pids(resources, path);
+                }
                 if unified {
                     min_limit(&mut resources.cpus, read(&path.join("cpu.max")).as_deref().and_then(v2_cpu));
                     min_limit(&mut resources.memory_bytes, read(&path.join("memory.max")).as_deref().and_then(memory_limit));
@@ -138,6 +158,7 @@ impl Resources {
             // Rust accounts for process CPU affinity, including cpuset restrictions.
             cpus: std::thread::available_parallelism().map_or(1, |n| n.get()),
             memory_bytes: host_memory().unwrap_or(256 * MIB),
+            pids_available: None,
         };
         if let (Some(groups), Some(mounts)) = (
             read(Path::new("/proc/self/cgroup")),
@@ -154,7 +175,7 @@ pub(crate) fn supports_auto(field: &str) -> bool {
 }
 
 fn is_auto(values: &Map<String, Value>, field: &str) -> bool {
-    values.get(field).map_or(true, |value| value.as_str() == Some("auto"))
+    values.get(field).is_none_or(|value| value.as_str() == Some("auto"))
 }
 
 fn number(values: &Map<String, Value>, field: &str, fallback: usize) -> usize {
@@ -173,12 +194,16 @@ pub(crate) fn resolve(values: &mut Map<String, Value>, resources: Resources) {
     let cpus = resources.cpus.clamp(1, 256);
     // Keep substantial headroom for TLS, sockets, allocator metadata and the
     // rest of the host/container. These are sizing heuristics, not RSS guarantees.
-    let workers = cpus.min((memory / (16 * MIB)).max(1)).min(32);
+    // Reserve one task slot for health checks and at least one for DNS or other blocking I/O.
+    let thread_budget = resources.pids_available.map(|n| n.saturating_sub(1));
+    let worker_budget = thread_budget.map_or(32, |n| n.saturating_sub(1).max(1));
+    let workers = cpus.min((memory / (16 * MIB)).max(1)).min(32).min(worker_budget);
     set_auto(values, "worker_threads", workers);
     let workers = number(values, "worker_threads", workers).clamp(1, 256);
-
-    set_auto(values, "blocking_threads", (workers.saturating_mul(2))
-        .min((memory / (16 * MIB)).max(1)).clamp(1, 64));
+    let worker_slots = if workers == 1 { 0 } else { workers };
+    let blocking_budget = thread_budget.map_or(64, |n| n.saturating_sub(worker_slots).max(1));
+    set_auto(values, "blocking_threads", workers.saturating_mul(2)
+        .min((memory / (16 * MIB)).max(1)).min(blocking_budget).clamp(1, 64));
 
     let form = number(values, "max_form_bytes", 65_536).max(1);
     let state = number(values, "max_state_bytes", 4096).max(1).saturating_add(75);
@@ -254,21 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn task_limits_bound_worker_and_blocking_threads() {
+        assert_eq!(available_pids("max", "5"), None);
+        assert_eq!(available_pids("8", "3"), Some(5));
+        assert_eq!(available_pids("8", "9"), Some(0));
+        assert_eq!(available_pids("8", "0"), Some(8));
+        let mut values = Map::new();
+        resolve(&mut values, Resources { cpus: 32, memory_bytes: 1024 * MIB, pids_available: Some(3) });
+        assert_eq!(values["worker_threads"], json!(1));
+        assert_eq!(values["blocking_threads"], json!(2));
+        let mut values = Map::new();
+        resolve(&mut values, Resources { cpus: 32, memory_bytes: 1024 * MIB, pids_available: Some(8) });
+        let workers = values["worker_threads"].as_u64().unwrap();
+        let blocking = values["blocking_threads"].as_u64().unwrap();
+        assert!(if workers == 1 { blocking + 1 <= 8 } else { workers + blocking + 1 <= 8 });
+    }
+
+    #[test]
     fn adaptive_limits_and_manual_overrides() {
         let mut small = Map::new();
-        resolve(&mut small, Resources { cpus: 1, memory_bytes: 64 * MIB });
+        resolve(&mut small, Resources { cpus: 1, memory_bytes: 64 * MIB, pids_available: None });
         assert_eq!(small["worker_threads"], json!(1));
         assert_eq!(small["validation_limit"], json!(1));
         assert!(small["connection_limit"].as_u64().unwrap() > 0);
         let mut large = Map::new();
-        resolve(&mut large, Resources { cpus: 8, memory_bytes: 2 * 1024 * MIB });
+        resolve(&mut large, Resources { cpus: 8, memory_bytes: 2 * 1024 * MIB, pids_available: None });
         assert_eq!(large["worker_threads"], json!(8));
         assert!(large["validation_limit"].as_u64() > small["validation_limit"].as_u64());
         assert!(large["token_store_max_bytes"].as_u64() > small["token_store_max_bytes"].as_u64());
 
         let mut explicit = json!({"worker_threads": 1, "request_limit": 3, "pool_max_idle_per_host": 0,
             "token_store_capacity": 42, "store_shards": "auto"}).as_object().unwrap().clone();
-        resolve(&mut explicit, Resources { cpus: 32, memory_bytes: 1024 * MIB });
+        resolve(&mut explicit, Resources { cpus: 32, memory_bytes: 1024 * MIB, pids_available: None });
         assert_eq!(explicit["worker_threads"], json!(1));
         assert_eq!(explicit["request_limit"], json!(3));
         assert_eq!(explicit["pool_max_idle_per_host"], json!(0));

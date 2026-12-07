@@ -52,6 +52,8 @@ pub(crate) struct Settings {
     pub connection_limit: usize,
     #[serde(default = "default_header_timeout")]
     pub header_timeout_seconds: u64,
+    #[serde(default = "default_header_timeout")]
+    pub write_timeout_seconds: u64,
     #[serde(default = "default_header_bytes")]
     pub max_header_bytes: usize,
     #[serde(default = "default_shutdown_timeout")]
@@ -107,7 +109,7 @@ const NUMBER_FIELDS: &[&str] = &[
     "body_timeout_seconds", "pool_max_idle_per_host",
     "max_form_bytes", "max_state_bytes", "max_ticket_bytes", "max_xml_bytes",
     "max_xml_nodes", "max_profile_bytes", "connection_limit", "header_timeout_seconds",
-    "max_header_bytes", "shutdown_timeout_seconds", "max_parameters",
+    "max_header_bytes", "shutdown_timeout_seconds", "max_parameters", "write_timeout_seconds",
 ];
 
 fn environment_value(key: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -157,9 +159,12 @@ fn valid_url(field: &str, value: &str, reserved: &[&str]) -> Result<(), Box<dyn 
         *b != b'%' || value.as_bytes().get(i + 1..i + 3)
             .is_some_and(|pair| pair.iter().all(u8::is_ascii_hexdigit))
     });
+    let valid_query = url.query().is_none_or(|query| {
+        crate::parse_params(query.as_bytes(), 16 * 1024 * 1024, 4096).is_ok()
+    });
     if url.scheme() != "https" || url.host_str().is_none() || !url.username().is_empty()
         || url.password().is_some() || url.fragment().is_some()
-        || !value.starts_with("https://") || !valid_bytes || !valid_percent
+        || !value.starts_with("https://") || !valid_bytes || !valid_percent || !valid_query
         || http_authority_has_userinfo(value)
         || url.query_pairs().any(|(k, _)| reserved.contains(&k.as_ref()))
     {
@@ -237,6 +242,13 @@ impl Config {
             return Err("cookie_path must be an absolute cookie path without control characters or semicolons".into());
         }
         let service = Url::parse(&settings.service_url)?;
+        let service_query = service.query().unwrap_or_default();
+        let service_params = crate::parse_params(service_query.as_bytes(), settings.max_form_bytes, settings.max_parameters)
+            .map_err(|_| "service_url contains invalid or excessive query parameters")?;
+        let generated_params = if settings.bind_service_to_flow { 2 } else { 1 };
+        if service_params.len().saturating_add(generated_params) > settings.max_parameters {
+            return Err("service_url query must leave room for the CAS ticket and flow parameter".into());
+        }
         let path = service.path();
         let cookie = settings.cookie_path.as_str();
         if !(path == cookie || path.strip_prefix(cookie).is_some_and(|rest| cookie.ends_with('/') || rest.starts_with('/'))) {
@@ -259,6 +271,7 @@ impl Config {
             ("blocking_thread_keep_alive_seconds", settings.blocking_thread_keep_alive_seconds),
             ("pool_idle_timeout_seconds", settings.pool_idle_timeout_seconds),
             ("header_timeout_seconds", settings.header_timeout_seconds),
+            ("write_timeout_seconds", settings.write_timeout_seconds),
             ("shutdown_timeout_seconds", settings.shutdown_timeout_seconds),
         ] {
             bounded(name, value, 3600)?;
@@ -299,6 +312,12 @@ impl Config {
         }
         if settings.validation_limit > settings.request_limit {
             return Err("validation_limit must not exceed request_limit".into());
+        }
+        if let Some(available) = detected.pids_available {
+            let workers = if settings.worker_threads == 1 { 0 } else { settings.worker_threads };
+            if workers.saturating_add(settings.blocking_threads).saturating_add(1) > available {
+                return Err("worker and blocking thread limits exceed available cgroup task slots; reserve one slot for health checks".into());
+            }
         }
         let flow_overhead = 32 + if settings.bind_service_to_flow { 43 } else { 0 };
         if settings.max_state_bytes.saturating_add(flow_overhead) > settings.flow_store_max_bytes
@@ -359,11 +378,24 @@ mod tests {
 
     #[test]
     fn automatic_configuration_on_small_host() {
-        let config = Config::with_resources(example(), Resources { cpus: 1, memory_bytes: 64 * 1024 * 1024 }).unwrap();
+        let config = Config::with_resources(example(), Resources { cpus: 1, memory_bytes: 64 * 1024 * 1024, pids_available: None }).unwrap();
         assert_eq!(config.worker_threads, 1);
         assert_eq!(config.validation_limit, 1);
         assert!(config.request_limit > 0);
         assert_eq!(config.token_store_max_bytes, 8 * 1024 * 1024);
+    }
+
+    #[test]
+    fn task_limit_rejects_explicit_thread_overcommit() {
+        let mut values = example();
+        values["worker_threads"] = Value::from(4);
+        values["blocking_threads"] = Value::from(4);
+        assert!(Config::with_resources(values, Resources {
+            cpus: 8, memory_bytes: 1024 * 1024 * 1024, pids_available: Some(4),
+        }).is_err());
+        assert!(Config::with_resources(example(), Resources {
+            cpus: 8, memory_bytes: 1024 * 1024 * 1024, pids_available: Some(1),
+        }).is_err());
     }
 
     #[test]
@@ -373,6 +405,8 @@ mod tests {
             ("service_url", Value::from("https://example.invalid/cas/callback?ticket=bad")),
             ("service_url", Value::from("https://example.invalid/cas/callback?bridge_flow=bad")),
             ("service_url", Value::from("https://example.invalid/cas/callback?x=%GG")),
+            ("service_url", Value::from("https://example.invalid/cas/callback?x=%FF")),
+            ("service_url", Value::from("https://example.invalid/cas/callback?x=1&%78=2")),
             ("login_url", Value::from("https://@example.invalid/login")),
             ("cookie_path", Value::from("/unrelated")),
             ("max_header_bytes", Value::from(4096)),

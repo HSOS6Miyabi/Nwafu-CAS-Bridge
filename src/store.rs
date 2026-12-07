@@ -11,6 +11,17 @@ use tokio::{sync::Notify, time::Instant};
 type Key = [u8; 32];
 const CLEANUP_BATCH: usize = 64;
 
+fn reserve_counter(counter: &AtomicUsize, amount: usize, limit: usize) -> bool {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = current.checked_add(amount).filter(|value| *value <= limit) else { return false };
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 struct Entry<T> {
     expires: Instant,
     value: T,
@@ -69,14 +80,10 @@ impl<T> Store<T> {
     }
 
     fn reserve(&self, weight: usize) -> bool {
-        if self.count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            (n < self.capacity).then_some(n + 1)
-        }).is_err() {
+        if !reserve_counter(&self.count, 1, self.capacity) {
             return false;
         }
-        if self.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-            n.checked_add(weight).filter(|total| *total <= self.byte_capacity)
-        }).is_err() {
+        if !reserve_counter(&self.bytes, weight, self.byte_capacity) {
             self.count.fetch_sub(1, Ordering::Relaxed);
             return false;
         }
