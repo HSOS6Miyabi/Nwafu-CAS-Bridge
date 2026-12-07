@@ -198,7 +198,7 @@ impl Config {
             Err(err) => return Err(err.into()),
         };
         apply_environment(&mut values)?;
-        if values.get("capture_directory").map_or(true, Value::is_null) {
+        if values.get("capture_directory").is_none_or(Value::is_null) {
             if let Some(dir) = env::var_os("STATE_DIRECTORY") {
                 values.insert("capture_directory".to_owned(), serde_json::to_value(PathBuf::from(dir))?);
             }

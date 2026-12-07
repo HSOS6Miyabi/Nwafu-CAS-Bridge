@@ -469,17 +469,14 @@ async fn dispatch_inner(state: &Arc<AppState>, request: Request) -> Result<Respo
             let weight = oauth_state.len() + service_nonce.as_ref().map_or(0, String::len)
                 + challenge.as_ref().map_or(0, |value| value.len());
             let cookie_name = state.cookie_name(service_nonce.as_deref());
-            let flow = state.flows.insert(Flow { callback, state: oauth_state.to_owned(), service_nonce, challenge }, weight)?;
-            let cookie = state.session_cookie(&cookie_name, &flow)?;
-            if !state.config.bind_service_to_flow {
-                // Starting a new fixed-address login replaces the previous browser session.
-                if let Ok(previous) = find_flow_cookie(request.headers(), &cookie_name) {
-                    if previous != flow {
-                        let _ = state.flows.take_if(previous, |_| Ok(()));
-                    }
-                }
-            }
-            Ok(redirect(location, cookie))
+            let previous = if state.config.bind_service_to_flow {
+                None
+            } else {
+                find_flow_cookie(request.headers(), &cookie_name).ok()
+            };
+            let flow = state.flows.insert_replacing(previous,
+                Flow { callback, state: oauth_state.to_owned(), service_nonce, challenge }, weight)?;
+            Ok(redirect(location, state.session_cookie(&cookie_name, &flow)?))
         }
         (&Method::GET, "/cas-callback") => {
             let nonce = query.get("bridge_flow").map(|value| value.as_ref());
@@ -497,16 +494,22 @@ async fn dispatch_inner(state: &Arc<AppState>, request: Request) -> Result<Respo
             cas::check_ticket(&state.config, ticket)?;
             // An overloaded upstream must not consume a browser session.
             let permit = Arc::clone(&state.validation_slots).try_acquire_owned().map_err(|_| Failure::busy())?;
-            let Flow { callback, state: oauth_state, service_nonce, challenge } = state.flows.take_if(cookie, |flow| {
-                if flow.service_nonce.as_deref() != query.get("bridge_flow").map(|value| value.as_ref()) {
-                    return Err(Failure::bad("invalid_cas_flow"));
-                }
-                Ok(())
-            })?;
+            // Reserve the largest possible authorization code payload before
+            // consuming the session or sending the single-use ticket upstream.
+            // Lock ordering is flows -> codes -> tokens, never reversed.
+            let (Flow { callback, state: oauth_state, service_nonce, challenge }, code_slot) =
+                state.flows.consume_with(cookie, |flow| {
+                    if flow.service_nonce.as_deref() != nonce {
+                        return Err(Failure::bad("invalid_cas_flow"));
+                    }
+                    let budget = state.config.max_profile_bytes
+                        + flow.challenge.as_ref().map_or(0, |value| value.len());
+                    state.codes.reserve_entry(budget)
+                })?;
             let service = service_nonce.as_deref().map(|nonce| with_query(&state.config.service_url, &[("bridge_flow", nonce)]));
             let profile = cas::validate_ticket(state, ticket, service.as_deref(), permit).await?;
             let weight = profile.len() + challenge.as_ref().map_or(0, |value| value.len());
-            let code = state.codes.insert(Grant { callback, profile, challenge }, weight)?;
+            let code = code_slot.commit(Grant { callback, profile, challenge }, weight)?;
             let location = HeaderValue::from_str(&with_query(&state.config.callbacks[callback], &[("code", &code), ("state", &oauth_state)]))
                 .map_err(|_| Failure::unavailable())?;
             Ok(redirect(location, clear_cookie))

@@ -157,7 +157,7 @@ location = /cas/bridge/health {
 
 上述路径配置对应的 CAS 服务地址为 `https://bridge.example.invalid/cas/bridge/callback`，OAuth 授权地址为 `https://bridge.example.invalid/cas/bridge/authorize`。浏览器访问这两个端点时应使用相同的 HTTPS 域名，且 Cookie 路径应覆盖两者。浏览器会话 Cookie 使用 `Secure`、`HttpOnly` 和 `SameSite=Lax` 属性。CAS 回调地址必须由 CAS 服务管理方允许使用，并通过浏览器 GET 请求传递 Ticket。
 
-如 CAS 服务允许在已注册的回调地址上附加查询参数，建议将 `CAS_BRIDGE_BIND_SERVICE_TO_FLOW` 设为 `true`。每次登录时，转接服务生成独立的随机 `bridge_flow` 参数，将其加入 CAS 的 `service` 地址，并在回调及 Ticket 验证时检查同一会话。启用前须确认 CAS 服务登记规则允许该参数，且 CAS 会按完整的 `service` 地址验证 Ticket。仅接受固定回调地址的 CAS 服务可保持此参数为 `false`。固定地址模式仍依赖浏览器会话 Cookie，无法将 CAS Ticket 与特定登录会话进行独立的服务地址绑定。启用会话地址绑定后，每次登录使用独立的 Cookie 名称和随机值，可在同一浏览器中并行完成多个登录流程。完成某次登录时仅删除该流程的 Cookie。固定地址模式使用单个会话 Cookie，新的登录请求会使此前的浏览器会话失效。
+如 CAS 服务允许在已注册的回调地址上附加查询参数，建议将 `CAS_BRIDGE_BIND_SERVICE_TO_FLOW` 设为 `true`。每次登录时，转接服务生成独立的随机 `bridge_flow` 参数，将其加入 CAS 的 `service` 地址，并在回调及 Ticket 验证时检查同一会话。启用前须确认 CAS 服务登记规则允许该参数，且 CAS 会按完整的 `service` 地址验证 Ticket。仅接受固定回调地址的 CAS 服务可保持此参数为 `false`。固定地址模式仍依赖浏览器会话 Cookie，无法将 CAS Ticket 与特定登录会话进行独立的服务地址绑定。启用会话地址绑定后，每次登录使用独立的 Cookie 名称和随机值，可在同一浏览器中并行完成多个登录流程。完成某次登录时仅删除该流程的 Cookie。固定地址模式使用单个会话 Cookie。新会话成功替换旧会话时会重新生成凭据并复用其存储位置；若可用字节预算不足，则保留原有会话。
 
 重新加载反向代理后，检查公网健康端点：
 
@@ -370,7 +370,7 @@ CAS 用户属性映射规则：
 | 415 | `unsupported_media_type` | 令牌请求使用 application/x-www-form-urlencoded |
 | 502 | `invalid_cas_response` / `cas_missing_user` | 检查 CAS 返回的 XML、命名空间、用户字段和大小限制 |
 | 502 | `cas_bridge_unavailable` | 检查上游网络、DNS、TLS 证书、响应状态及超时 |
-| 503 | `bridge_busy` | 检查并发请求数和存储预算；令牌兑换阶段可在授权码有效期内重试 |
+| 503 | `bridge_busy` | 检查并发请求数和存储预算；若 CAS 验证尚未开始，可在 Ticket 和会话有效期内重试；令牌兑换阶段可在授权码有效期内重试 |
 | 503 | `bridge_not_configured` | 设置非空客户端密钥的 SHA-256 摘要后重新创建容器 |
 
 如果 Casdoor 报告无法读取外部用户 ID，首先检查 User mapping 的 ID 是否设置为 `id`，并核对用户信息接口返回值。遇到多个容器实例造成会话失效时，应确保转接服务使用单个实例；当前内存状态未在实例之间共享。
@@ -440,7 +440,7 @@ services:
 ### 3. 安全与性能
 
 - Tokio 和 Axum 提供异步 HTTP 服务；reqwest 共享连接池并通过 rustls 验证上游 HTTPS 证书，禁用上游重定向、代理及自动重试，避免重复提交一次性 CAS Ticket。
-- 三种状态分别采用分片存储，使用密码学安全随机数生成 256 位凭据，限制记录数量和数据大小；令牌兑换成功时原子消费授权码，校验失败或令牌存储容量不足时保留尚未过期的授权码。
+- 三种状态分别采用分片存储，使用密码学安全随机数生成 32 字节凭据，限制记录数量和数据大小。验证 CAS Ticket 前先预留授权码记录及其最大数据大小预算；容量不足时保留浏览器会话，不向 CAS 发送验证请求。验证失败或任务取消时归还预留容量，成功时按实际用户信息大小计算占用量。令牌兑换成功时原子消费授权码，校验失败或令牌存储容量不足时保留尚未过期的授权码。
 - 清理任务在下一条记录到期或存储状态变化时唤醒，存储为空时休眠。集中到期的数据按批次清理，大型空哈希表释放预留容量。
 - 限制 TCP 连接、并发请求、HTTP 请求头、表单参数及 XML 解析规模。连接读取请求头超时或响应持续无法写入时关闭。拒绝携带请求体的非令牌接口请求，并关闭未成功处理请求体的连接。服务关闭时等待现有连接结束，超时后终止剩余连接。较大的 XML 响应交由阻塞线程池处理。拒绝 DTD、实体声明、歧义认证结果及歧义用户标识。用户信息采用带大小限制的缓冲区序列化一次，包括 JSON 转义后的实际字节数，之后复用不可变字节数据。
 - 会话、授权码和访问令牌均保存在进程内存中，容器重启后失效。使用单个实例部署；反向代理应根据实际负载限制请求速率及连接数。
@@ -476,4 +476,4 @@ python3 scripts/measure.py
 
 进程内基准测试测量并发用户信息请求的吞吐量和响应延迟；容器测试测量未压缩镜像大小、HTTP 健康接口吞吐量、延迟、闲置 CPU 使用率、RSS 和线程数量。实测性能受宿主机、资源配额及请求负载影响。
 
-仓库提交 `Cargo.lock`，原生构建及容器构建均使用已锁定的 Rust 依赖版本。GitHub Actions 自动运行功能测试、静态代码分析和性能测试，并在实际 CPU、内存及进程数量限制下验证容器资源探测功能。验证成功后，将 Linux amd64 镜像发布到 Docker Hub 的 `kenvix/cas-bridge`，包括版本标签和 `latest` 标签；GitHub Releases 提供 Linux x86-64 可执行文件、配置示例和 SHA-256 校验文件。
+仓库提交 `Cargo.lock`，原生构建及容器构建均使用已锁定的 Rust 依赖版本。GitHub Actions 自动运行功能测试、静态代码分析、RustSec 依赖漏洞检查和性能测试，并在实际 CPU、内存及进程数量限制下验证容器资源探测功能。验证成功后，将 Linux amd64 镜像发布到 Docker Hub 的 `kenvix/cas-bridge`，包括版本标签和 `latest` 标签；GitHub Releases 提供 Linux x86-64 可执行文件、配置示例和 SHA-256 校验文件。

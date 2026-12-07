@@ -112,6 +112,11 @@ jobs:
             dist/*.tar.gz
             dist/*.sha256
           if-no-files-found: error
+      - name: Audit Rust dependencies
+        run: |
+          set -euo pipefail
+          cargo install cargo-audit --locked --quiet
+          cargo audit
       - name: Sign in to Docker Hub
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: docker/login-action@v3
@@ -154,4 +159,4 @@ jobs:
           fi
           gh release create "$tag" dist/*.tar.gz dist/*.sha256 \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" \
-            --notes "Nwafu CAS Bridge $version. Isolated parallel browser sessions, cgroup task limits, bounded HTTP response writes and JSON serialization, strict request validation and locked Rust dependencies. Static Docker Hub image kenvix/cas-bridge:$version, Linux x86-64 executable and checksum."
+            --notes "Nwafu CAS Bridge $version. Reserved authorization-code capacity, atomic browser-session replacement, bounded resource usage and RustSec dependency auditing. Static Docker Hub image kenvix/cas-bridge:$version, Linux x86-64 executable and checksum."

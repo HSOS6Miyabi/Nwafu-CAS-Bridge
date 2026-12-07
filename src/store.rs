@@ -58,6 +58,40 @@ pub(crate) struct Store<T> {
     invalid: Failure,
 }
 
+// A reservation owns both one entry slot and its maximum payload budget.
+// It holds no shard lock and can safely survive asynchronous work.
+pub(crate) struct Reservation<'a, T> {
+    store: &'a Store<T>,
+    weight: usize,
+    active: bool,
+}
+
+impl<T> Reservation<'_, T> {
+    pub(crate) fn commit(mut self, value: T, weight: usize) -> Result<String, Failure> {
+        if weight > self.weight {
+            return Err(Failure::busy());
+        }
+        let encoded = self.store.insert_reserved(value, weight)?;
+        self.store.bytes.fetch_sub(self.weight - weight, Ordering::Relaxed);
+        self.active = false;
+        Ok(encoded)
+    }
+}
+
+impl<T> Drop for Reservation<'_, T> {
+    fn drop(&mut self) {
+        if self.active {
+            self.store.release(1, self.weight);
+        }
+    }
+}
+
+fn random_key() -> Result<Key, Failure> {
+    let mut key = [0u8; 32];
+    getrandom::getrandom(&mut key).map_err(|_| Failure::unavailable())?;
+    Ok(key)
+}
+
 impl<T> Store<T> {
     pub(crate) fn new(ttl: Duration, capacity: usize, byte_capacity: usize, shards: usize, invalid: Failure) -> Self {
         assert!(shards.is_power_of_two() && shards <= 256);
@@ -95,23 +129,26 @@ impl<T> Store<T> {
         self.count.fetch_sub(count, Ordering::Relaxed);
     }
 
-    pub(crate) fn insert(&self, value: T, weight: usize) -> Result<String, Failure> {
+    pub(crate) fn reserve_entry(&self, weight: usize) -> Result<Reservation<'_, T>, Failure> {
         if weight > self.byte_capacity {
             return Err(Failure::busy());
         }
-        // Reserve capacity before touching the map, including on rejected insertions.
         if !self.reserve(weight) {
             self.purge_and_next();
             if !self.reserve(weight) {
                 return Err(Failure::busy());
             }
         }
+        Ok(Reservation { store: self, weight, active: true })
+    }
+
+    pub(crate) fn insert(&self, value: T, weight: usize) -> Result<String, Failure> {
+        self.reserve_entry(weight)?.commit(value, weight)
+    }
+
+    fn insert_reserved(&self, value: T, weight: usize) -> Result<String, Failure> {
         loop {
-            let mut key = [0u8; 32];
-            if getrandom::getrandom(&mut key).is_err() {
-                self.release(1, weight);
-                return Err(Failure::unavailable());
-            }
+            let key = random_key()?;
             let mut shard = self.shard(&key).lock();
             let was_empty = shard.entries.is_empty();
             let MapEntry::Vacant(entry) = shard.entries.entry(key) else {
@@ -124,6 +161,52 @@ impl<T> Store<T> {
             if was_empty {
                 self.changed.notify_one();
             }
+            return Ok(URL_SAFE_NO_PAD.encode(key));
+        }
+    }
+
+    // Rotate a browser session in its current shard so the old entry's slot
+    // remains available even when the store is full. The fresh key retains at
+    // least 248 random bits, and no other shard is locked during replacement.
+    pub(crate) fn insert_replacing(
+        &self, previous: Option<&str>, value: T, weight: usize,
+    ) -> Result<String, Failure> {
+        if weight > self.byte_capacity {
+            return Err(Failure::busy());
+        }
+        let Some(old_key) = previous.and_then(decode_key) else {
+            return self.insert(value, weight);
+        };
+        let mask = (self.shards.len() - 1) as u8;
+        let mut reclaimed = false;
+        loop {
+            let mut key = random_key()?;
+            key[0] = (key[0] & !mask) | (old_key[0] & mask);
+            let mut shard = self.shard(&old_key).lock();
+            let Some(old_weight) = shard.entries.get(&old_key).map(|entry| entry.weight) else {
+                drop(shard);
+                return self.insert(value, weight);
+            };
+            if shard.entries.contains_key(&key) {
+                continue;
+            }
+            if !reserve_counter(&self.bytes, weight.saturating_sub(old_weight), self.byte_capacity) {
+                drop(shard);
+                if reclaimed {
+                    return Err(Failure::busy());
+                }
+                self.purge_and_next();
+                reclaimed = true;
+                continue;
+            }
+            let retired = shard.remove(&old_key).expect("entry exists while shard is locked");
+            let expires = Instant::now() + self.ttl;
+            shard.entries.insert(key, Entry { expires, value, weight });
+            shard.expiry.insert((expires, key));
+            self.bytes.fetch_sub(old_weight.saturating_sub(weight), Ordering::Relaxed);
+            drop(shard);
+            drop(retired);
+            self.changed.notify_one();
             return Ok(URL_SAFE_NO_PAD.encode(key));
         }
     }
@@ -157,7 +240,8 @@ impl<T> Store<T> {
         }
     }
 
-    pub(crate) fn take_if(
+    #[cfg(test)]
+    fn take_if(
         &self,
         encoded: &str,
         validate: impl FnOnce(&T) -> Result<(), Failure>,
@@ -293,6 +377,75 @@ mod tests {
         assert_eq!(s.insert(2, 4).unwrap_err().code, "bridge_busy");
         assert_eq!(s.take(&a).unwrap(), 1);
         assert!(s.insert(2, 8).is_ok());
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn reservation_releases_capacity_and_unused_bytes() {
+        let s = Store::new(Duration::from_secs(60), 1, 16, 4, Failure::bad("invalid"));
+        let slot = s.reserve_entry(16).unwrap();
+        assert!(s.insert(7, 1).is_err());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 16);
+        drop(slot);
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 0);
+
+        let key = s.reserve_entry(16).unwrap().commit(42, 3).unwrap();
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 3);
+        assert_eq!(s.take(&key).unwrap(), 42);
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 0);
+
+        assert!(s.reserve_entry(4).unwrap().commit(7, 5).is_err());
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_reservation_releases_capacity() {
+        let s = Arc::new(store(Duration::from_secs(60), 1));
+        let worker = Arc::clone(&s);
+        let (ready, reserved) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _slot = worker.reserve_entry(4).unwrap();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        reserved.await.unwrap();
+        assert!(s.insert(9, 4).is_err());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(s.len(), 0);
+        assert!(s.insert(9, 4).is_ok());
+    }
+
+    #[test]
+    fn rotation_reuses_entry_and_preserves_old_session_on_failure() {
+        let s = Store::new(Duration::from_secs(60), 1, 8, 16, Failure::bad("invalid"));
+        let old = s.insert(1, 4).unwrap();
+        assert!(s.insert_replacing(Some(&old), 2, 9).is_err());
+        assert_eq!(s.get(&old).unwrap(), 1);
+        let new = s.insert_replacing(Some(&old), 2, 8).unwrap();
+        assert_ne!(new, old);
+        assert!(s.get(&old).is_err());
+        assert_eq!(s.get(&new).unwrap(), 2);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 8);
+        let next = s.insert_replacing(Some(&new), 3, 2).unwrap();
+        assert_eq!(s.bytes.load(Ordering::Relaxed), 2);
+        assert_eq!(s.take(&next).unwrap(), 3);
+        assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn rotation_does_not_discard_session_when_extra_bytes_are_unavailable() {
+        let s = Store::new(Duration::from_secs(60), 2, 8, 4, Failure::bad("invalid"));
+        let a = s.insert(1, 4).unwrap();
+        let b = s.insert(2, 4).unwrap();
+        assert!(s.insert_replacing(Some(&a), 3, 5).is_err());
+        assert_eq!(s.get(&a).unwrap(), 1);
+        assert_eq!(s.get(&b).unwrap(), 2);
         assert_eq!(s.bytes.load(Ordering::Relaxed), 8);
     }
 

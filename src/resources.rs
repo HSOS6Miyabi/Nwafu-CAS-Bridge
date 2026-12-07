@@ -292,7 +292,7 @@ mod tests {
         resolve(&mut values, Resources { cpus: 32, memory_bytes: 1024 * MIB, pids_available: Some(8) });
         let workers = values["worker_threads"].as_u64().unwrap();
         let blocking = values["blocking_threads"].as_u64().unwrap();
-        assert!(if workers == 1 { blocking + 1 <= 8 } else { workers + blocking + 1 <= 8 });
+        assert!(if workers == 1 { blocking < 8 } else { workers + blocking < 8 });
     }
 
     #[test]

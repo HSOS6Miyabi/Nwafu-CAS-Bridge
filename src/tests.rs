@@ -356,7 +356,9 @@ async fn bound_parallel_logins_keep_separate_cookies_and_callbacks() {
 
 #[tokio::test]
 async fn fixed_address_replaces_superseded_session() {
-    let (app, server) = make_app().await;
+    let mut values = config_values();
+    values["flow_store_capacity"] = json!(1);
+    let (app, _, server) = make_app_for(Config::from_value(values).unwrap()).await;
     let previous = authorize(&app).await;
     let request = Request::builder().uri(auth_uri(&config().callbacks[0]))
         .header(header::COOKIE, &previous).body(Body::empty()).unwrap();
@@ -391,6 +393,37 @@ async fn rejects_unsupported_authorization_modes_and_ambiguous_content_type() {
     let response = send(&app, request).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     assert_eq!(response.headers()[header::CONNECTION], "close");
+    server.abort();
+}
+
+#[tokio::test]
+async fn full_code_store_preserves_cas_session_until_retry() {
+    let mut values = config_values();
+    values["code_store_capacity"] = json!(1);
+    let (app, state, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let previous_code = state.codes.insert(Grant {
+        callback: 0, profile: Bytes::from_static(b"existing"), challenge: None,
+    }, 8).unwrap();
+    let cookie = authorize(&app).await;
+    let response = send(&app, callback_request(&cookie, "ST-test")).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    state.codes.take(&previous_code).unwrap();
+    let code = code_from_response(send(&app, callback_request(&cookie, "ST-test")).await);
+    assert_eq!(send(&app, token_request(&code, &config().callbacks[0], true)).await.status(), StatusCode::OK);
+    server.abort();
+}
+
+#[tokio::test]
+async fn cas_failure_releases_reserved_code_budget() {
+    let mut values = config_values();
+    values["code_store_capacity"] = json!(1);
+    let (app, _, server) = make_app_for(Config::from_value(values).unwrap()).await;
+    let cookie = authorize(&app).await;
+    let response = send(&app, callback_request(&cookie, "ST-invalid")).await;
+    assert_eq!(body(response).await["error"], "cas_INVALID_TICKET");
+    let cookie = authorize(&app).await;
+    let code = code_from_response(send(&app, callback_request(&cookie, "ST-test")).await);
+    assert_eq!(send(&app, token_request(&code, &config().callbacks[0], true)).await.status(), StatusCode::OK);
     server.abort();
 }
 
